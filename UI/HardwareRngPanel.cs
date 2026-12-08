@@ -23,7 +23,7 @@ public sealed class HardwareRngPanel : Panel
 
     private readonly BdaGraphEngine _bdaEngine;
     private readonly FmAudioGraphEngine _fmEngine;
-    private readonly HardwareRngEngine _rngEngine = new();
+    private readonly HardwareRngEngine _rngEngine;
 
     private readonly Func<BdaDeviceInfo?> _getSelectedDevice;
     private readonly Func<NetworkProviderMode> _getSelectedProviderMode;
@@ -77,6 +77,7 @@ public sealed class HardwareRngPanel : Panel
     public HardwareRngPanel(
         BdaGraphEngine bdaEngine,
         FmAudioGraphEngine fmEngine,
+        HardwareRngEngine rngEngine,
         Func<BdaDeviceInfo?> getSelectedDevice,
         Func<NetworkProviderMode> getSelectedProviderMode,
         Func<int, bool> ensureBdaRunningWithTap,
@@ -85,6 +86,7 @@ public sealed class HardwareRngPanel : Panel
     {
         _bdaEngine = bdaEngine;
         _fmEngine = fmEngine;
+        _rngEngine = rngEngine;
         _getSelectedDevice = getSelectedDevice;
         _getSelectedProviderMode = getSelectedProviderMode;
         _ensureBdaRunningWithTap = ensureBdaRunningWithTap;
@@ -676,7 +678,7 @@ public sealed class HardwareRngPanel : Panel
             int next = freqs[_hopIndex % freqs.Length];
             _hopIndex++;
             _numFreq.Value = Math.Clamp(next, 174000, 862000);
-            _ = _bdaEngine.TuneToFrequency(next, verbose: false);
+            _ = _bdaEngine.TuneToFrequency(next, verbose: false, useDirectFrequencyFilter: false);
         }
     }
 
@@ -685,7 +687,7 @@ public sealed class HardwareRngPanel : Panel
         if (_useFmBand && _fmEngine.IsRunning)
             _ = _fmEngine.TuneFrequency((double)_numFreq.Value, verbose);
         else if (!_useFmBand && _bdaEngine.IsRunning)
-            _ = _bdaEngine.TuneToFrequency((int)_numFreq.Value, verbose);
+            _ = _bdaEngine.TuneToFrequency((int)_numFreq.Value, verbose, useDirectFrequencyFilter: false);
     }
 
     private void RefreshMetricsUi()
@@ -703,7 +705,7 @@ public sealed class HardwareRngPanel : Panel
         _barBitBalance.Value = Math.Clamp((int)Math.Round(snap.WhitenedOneBitPercent * 10.0), 0, 1000);
 
         _lblSourceB.Text =
-            $"Fonte (b) Jitter COM/USB (Stopwatch): {snap.LastDriverJitterTicks:N0} ticks ({snap.LastDriverJitterMicros:F1} µs)";
+            $"Fonte (b) Jitter COM/USB (LSB): {snap.LastDriverJitterTicks:N0} ticks ({snap.LastDriverJitterMicros:F1} µs · Pico {snap.PeakDriverJitterMicros:F1} µs)";
 
         string rateText = snap.SampleGrabberBytesPerSec >= 1024.0
             ? $"{snap.SampleGrabberBytesPerSec / 1024.0:F1} kB/s ({snap.SampleGrabberBytesPerSec:F0} bytes/s)"
@@ -741,16 +743,16 @@ public sealed class HardwareRngPanel : Panel
             _rngEngine.IngestDriverSample(tel.NodeReadings, tel.RawStrength, tel.QualityPercent, dt);
         }
 
-        var (hex, u64) = _rngEngine.ForceGenerateSeed();
-        _txtSeedHex.Text = hex;
-        _txtSeedUInt64.Text = u64.ToString(CultureInfo.InvariantCulture);
+        RngSeedEventArgs seed = _rngEngine.ForceGenerateSeed();
+        _txtSeedHex.Text = seed.SeedHex;
+        _txtSeedUInt64.Text = seed.SeedUInt64.ToString(CultureInfo.InvariantCulture);
         RefreshMetricsUi();
 
         _logCallback(new DiagnosticLogEntry
         {
             Level = LogLevel.Success,
             Stage = "RNG",
-            Message = $"Nova semente SHA-256 gerada | UInt64={u64} | Hex={hex[..16]}..."
+            Message = $"Nova semente SHA-256 gerada | UInt64={seed.SeedUInt64} | Hex={seed.SeedHex[..16]}... | Jitter={seed.CurrentJitterMicros:F1} µs"
         });
     }
 

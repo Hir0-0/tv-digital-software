@@ -53,6 +53,7 @@ public sealed class BdaGraphEngine : IDisposable
     private string _lastLoggedNodesSignature = string.Empty;
     private DateTime _lastNodesLogTime = DateTime.MinValue;
     private bool _forceNextNodesLog;
+    private bool _directFrequencyFilterUnsupported;
 
     public bool IsRunning { get; private set; }
     public int CurrentFrequencyKHz { get; private set; }
@@ -201,7 +202,7 @@ public sealed class BdaGraphEngine : IDisposable
         }
     }
 
-    public int TuneToFrequency(int frequencyKHz, bool verbose = true)
+    public int TuneToFrequency(int frequencyKHz, bool verbose = true, bool useDirectFrequencyFilter = true)
     {
         CurrentFrequencyKHz = frequencyKHz;
         if (!IsRunning)
@@ -216,11 +217,12 @@ public sealed class BdaGraphEngine : IDisposable
         // 1. Standard BDA TuneRequest via Network Provider (ITuner)
         int npHr = SubmitNetworkProviderTuneRequest(frequencyKHz, verbose);
 
-        // 2. Direct hardware frequency/bandwidth commit via IBDA_DeviceControl + IBDA_FrequencyFilter.
-        // Essential when using Generic Network Provider without TIF in a minimal Null Renderer graph,
-        // ensuring the RF synthesizer physically tunes to every UHF channel during Radar & Scan.
-        int hwHr = ApplyDirectHardwareFrequency(frequencyKHz, verbose);
+        // 2. Optional direct hardware commit via IBDA_FrequencyFilter.
+        // Disabled during Frequency Hopping or automatically if the driver returns ERROR_SET_NOT_FOUND (0x80070492).
+        if (!useDirectFrequencyFilter || _directFrequencyFilterUnsupported)
+            return npHr;
 
+        int hwHr = ApplyDirectHardwareFrequency(frequencyKHz, verbose);
         return hwHr >= 0 ? hwHr : npHr;
     }
 
@@ -389,6 +391,7 @@ public sealed class BdaGraphEngine : IDisposable
         ActiveTopologySummary = "Desconectado";
         _lastLoggedNodesSignature = string.Empty;
         _forceNextNodesLog = false;
+        _directFrequencyFilterUnsupported = false;
 
         try
         {
@@ -1213,6 +1216,18 @@ public sealed class BdaGraphEngine : IDisposable
             int hrCheck = tunerCtrl?.CheckChanges() ?? 0;
             int hrCommit = tunerCtrl?.CommitChanges() ?? lastFreqHr;
             _ = captureCtrl?.CommitChanges();
+
+            const int hrSetNotFound = unchecked((int)0x80070492);
+            const int hrNotImpl = unchecked((int)0x80004001);
+            if (lastFreqHr == hrSetNotFound || hrCommit == hrSetNotFound ||
+                lastFreqHr == hrNotImpl || hrCommit == hrNotImpl)
+            {
+                _directFrequencyFilterUnsupported = true;
+                Log(LogLevel.Info, "FREQCTL",
+                    "Driver não suporta commit direto em IBDA_FrequencyFilter; mantendo apenas ITuner.put_TuneRequest para evitar avisos repetidos.",
+                    lastFreqHr < 0 ? lastFreqHr : hrCommit);
+                return lastFreqHr < 0 ? lastFreqHr : hrCommit;
+            }
 
             if (verbose)
             {

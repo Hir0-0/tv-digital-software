@@ -15,11 +15,13 @@ public sealed class MainForm : Form
         Radar,
         Scan,
         FmRadio,
-        HardwareRng
+        HardwareRng,
+        FractalArt
     }
 
     private readonly BdaGraphEngine _engine = new();
     private readonly FmAudioGraphEngine _fmEngine = new();
+    private readonly HardwareRngEngine _rngEngine = new();
     private readonly List<DiagnosticLogEntry> _logEntries = [];
     private readonly List<ScanChannelResult> _scanResults = [];
     private readonly System.Windows.Forms.Timer _pollTimer;
@@ -55,10 +57,12 @@ public sealed class MainForm : Form
     private Button _btnModeScan = null!;
     private Button _btnModeFm = null!;
     private Button _btnModeRng = null!;
+    private Button _btnModeFractal = null!;
     private Panel _panelRadar = null!;
     private Panel _panelScan = null!;
     private FmRadioPanel _panelFmRadio = null!;
     private HardwareRngPanel _panelRng = null!;
+    private FractalArtPanel _panelFractalArt = null!;
 
     // Radar mode controls
     private ComboBox _cmbUhfChannel = null!;
@@ -85,9 +89,9 @@ public sealed class MainForm : Form
 
     public MainForm()
     {
-        Text = "BDA Signal Radar — TV Digital, Rádio FM & Hardware RNG (x64)";
-        Size = new Size(1240, 840);
-        MinimumSize = new Size(1040, 700);
+        Text = "BDA Signal Radar — TV Digital, Rádio FM, Hardware RNG & Arte Procedural (x64)";
+        Size = new Size(1280, 860);
+        MinimumSize = new Size(1060, 720);
         StartPosition = FormStartPosition.CenterScreen;
         BackColor = DarkTheme.BgWindow;
         ForeColor = DarkTheme.TextPrimary;
@@ -116,13 +120,14 @@ public sealed class MainForm : Form
         {
             Level = LogLevel.Info,
             Stage = "INIT",
-            Message = "BDA Signal Radar iniciado (.NET 8 WinForms x64) — Radar BDA, Varredura UHF, Rádio FM (Áudio) e Hardware RNG (Entropia RF)."
+            Message = "BDA Signal Radar iniciado (.NET 8 WinForms x64) — Radar BDA, Varredura UHF, Rádio FM, Hardware RNG (LSB) e Arte & Fractais."
         });
         RefreshDeviceList();
     }
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
+        _panelFractalArt?.StopHarvestingFromExternal();
         _panelRng?.StopCollectionFromExternal();
         _panelFmRadio?.StopFmFromExternal();
         StopScanIfRunning();
@@ -142,13 +147,13 @@ public sealed class MainForm : Form
             Orientation = Orientation.Horizontal,
             SplitterWidth = 5,
             BackColor = DarkTheme.BorderSubtle,
-            Panel1MinSize = 400,
+            Panel1MinSize = 420,
             Panel2MinSize = 140
         };
         Controls.Add(mainSplit);
         Load += (_, _) =>
         {
-            mainSplit.SplitterDistance = Math.Max(460, ClientSize.Height - 205);
+            mainSplit.SplitterDistance = Math.Max(480, ClientSize.Height - 195);
         };
 
         // ---- TOP WORKSPACE CONTAINER ----
@@ -179,20 +184,29 @@ public sealed class MainForm : Form
         _panelRng = new HardwareRngPanel(
             _engine,
             _fmEngine,
+            _rngEngine,
             () => _cmbDevices.SelectedItem as BdaDeviceInfo,
             () => (_cmbProvider.SelectedItem as NetworkProviderOption)?.Mode ?? NetworkProviderMode.IsdbT6MHz,
             EnsureBdaRunningForRng,
             EnsureFmRunningForRng,
             OnEngineLogEmitted);
+        _panelFractalArt = new FractalArtPanel(
+            _engine,
+            _rngEngine,
+            () => _cmbDevices.SelectedItem as BdaDeviceInfo,
+            EnsureBdaRunningForRng,
+            OnEngineLogEmitted);
 
         _panelScan.Visible = false;
         _panelFmRadio.Visible = false;
         _panelRng.Visible = false;
+        _panelFractalArt.Visible = false;
 
         modeHost.Controls.Add(_panelRadar);
         modeHost.Controls.Add(_panelScan);
         modeHost.Controls.Add(_panelFmRadio);
         modeHost.Controls.Add(_panelRng);
+        modeHost.Controls.Add(_panelFractalArt);
 
         var modeTabBar = BuildModeTabBar();
         _telemetryStrip = BuildTelemetryStrip();
@@ -399,26 +413,31 @@ public sealed class MainForm : Form
             Padding = new Padding(0, 4, 0, 0)
         };
 
-        _btnModeRadar = DarkTheme.CreateButton("📈  Modo Radar", DarkTheme.BgSurface, 185, 32);
-        _btnModeRadar.Margin = new Padding(0, 0, 6, 0);
+        _btnModeRadar = DarkTheme.CreateButton("📈 Modo Radar", DarkTheme.BgSurface, 142, 32);
+        _btnModeRadar.Margin = new Padding(0, 0, 5, 0);
         _btnModeRadar.Click += (_, _) => SwitchMode(AppMode.Radar);
 
-        _btnModeScan = DarkTheme.CreateButton("🔎  Varredura Rápida (14–51)", DarkTheme.BgWindow, 235, 32);
-        _btnModeScan.Margin = new Padding(0, 0, 6, 0);
+        _btnModeScan = DarkTheme.CreateButton("🔎 Varredura Rápida", DarkTheme.BgWindow, 174, 32);
+        _btnModeScan.Margin = new Padding(0, 0, 5, 0);
         _btnModeScan.Click += (_, _) => SwitchMode(AppMode.Scan);
 
-        _btnModeFm = DarkTheme.CreateButton("📻  Rádio FM (Áudio)", DarkTheme.BgWindow, 195, 32);
-        _btnModeFm.Margin = new Padding(0, 0, 6, 0);
+        _btnModeFm = DarkTheme.CreateButton("📻 Rádio FM (Áudio)", DarkTheme.BgWindow, 170, 32);
+        _btnModeFm.Margin = new Padding(0, 0, 5, 0);
         _btnModeFm.Click += (_, _) => SwitchMode(AppMode.FmRadio);
 
-        _btnModeRng = DarkTheme.CreateButton("🎲  Hardware RNG (Entropia RF)", DarkTheme.BgWindow, 245, 32);
-        _btnModeRng.Margin = new Padding(0);
+        _btnModeRng = DarkTheme.CreateButton("🎲 Hardware RNG", DarkTheme.BgWindow, 155, 32);
+        _btnModeRng.Margin = new Padding(0, 0, 5, 0);
         _btnModeRng.Click += (_, _) => SwitchMode(AppMode.HardwareRng);
+
+        _btnModeFractal = DarkTheme.CreateButton("🎨 Arte & Fractais (Jitter RNG)", DarkTheme.BgWindow, 236, 32);
+        _btnModeFractal.Margin = new Padding(0);
+        _btnModeFractal.Click += (_, _) => SwitchMode(AppMode.FractalArt);
 
         bar.Controls.Add(_btnModeRadar);
         bar.Controls.Add(_btnModeScan);
         bar.Controls.Add(_btnModeFm);
         bar.Controls.Add(_btnModeRng);
+        bar.Controls.Add(_btnModeFractal);
 
         UpdateModeTabAppearance(AppMode.Radar);
         return bar;
@@ -881,6 +900,7 @@ public sealed class MainForm : Form
 
     private void DisconnectTuner()
     {
+        _panelFractalArt.StopHarvestingFromExternal();
         _panelRng.StopCollectionFromExternal();
         StopScanIfRunning();
         _pollTimer.Stop();
@@ -891,6 +911,7 @@ public sealed class MainForm : Form
 
     private void BeforeStartFmGraph()
     {
+        _panelFractalArt.StopHarvestingFromExternal();
         _panelRng.StopCollectionFromExternal();
         StopScanIfRunning();
         if (_engine.IsRunning)
@@ -908,10 +929,10 @@ public sealed class MainForm : Form
         if (_fmEngine.IsRunning)
             _panelFmRadio.StopFmFromExternal();
 
-        // If already running with raw SampleGrabber tap, just tune to requested empty UHF freq
+        // If already running with raw SampleGrabber tap, just tune to requested empty UHF freq (ITuner only)
         if (_engine.IsRunning && _engine.HasRawSampleTapActive)
         {
-            _engine.TuneToFrequency(uhfFrequencyKHz, verbose: true);
+            _engine.TuneToFrequency(uhfFrequencyKHz, verbose: false, useDirectFrequencyFilter: false);
             return true;
         }
 
@@ -981,8 +1002,9 @@ public sealed class MainForm : Form
         _panelScan.Visible = mode == AppMode.Scan;
         _panelFmRadio.Visible = mode == AppMode.FmRadio;
         _panelRng.Visible = mode == AppMode.HardwareRng;
+        _panelFractalArt.Visible = mode == AppMode.FractalArt;
 
-        // Keep TV telemetry strip visible for Radar & Quick Scan; give full vertical room to FM & RNG
+        // Keep TV telemetry strip visible for Radar & Quick Scan; give full vertical room to FM, RNG & Fractal Art
         _telemetryStrip.Visible = mode is AppMode.Radar or AppMode.Scan;
         UpdateModeTabAppearance(mode);
     }
@@ -993,6 +1015,7 @@ public sealed class MainForm : Form
         StyleTabButton(_btnModeScan, active == AppMode.Scan);
         StyleTabButton(_btnModeFm, active == AppMode.FmRadio);
         StyleTabButton(_btnModeRng, active == AppMode.HardwareRng);
+        StyleTabButton(_btnModeFractal, active == AppMode.FractalArt);
     }
 
     private static void StyleTabButton(Button btn, bool active)
@@ -1084,7 +1107,7 @@ public sealed class MainForm : Form
 
     private void OnPollTimerTick(object? sender, EventArgs e)
     {
-        if (!_engine.IsRunning || _isScanning || _panelRng.IsCollecting) return;
+        if (!_engine.IsRunning || _isScanning || _panelRng.IsCollecting || _panelFractalArt.IsHarvesting) return;
         if (_currentMode is AppMode.Radar or AppMode.Scan)
             PollAndDisplayTelemetry();
     }
