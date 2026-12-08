@@ -10,7 +10,16 @@ public sealed class MainForm : Form
     private const int ScanDwellMs = 1500;
     private const int ScanSampleStepMs = 190;
 
+    private enum AppMode
+    {
+        Radar,
+        Scan,
+        FmRadio,
+        HardwareRng
+    }
+
     private readonly BdaGraphEngine _engine = new();
+    private readonly FmAudioGraphEngine _fmEngine = new();
     private readonly List<DiagnosticLogEntry> _logEntries = [];
     private readonly List<ScanChannelResult> _scanResults = [];
     private readonly System.Windows.Forms.Timer _pollTimer;
@@ -18,6 +27,7 @@ public sealed class MainForm : Form
     private CancellationTokenSource? _scanCts;
     private bool _isScanning;
     private bool _suppressUiEvents;
+    private AppMode _currentMode = AppMode.Radar;
 
     // Peak hold tracking for current frequency
     private int _peakQualityPercent;
@@ -33,6 +43,7 @@ public sealed class MainForm : Form
     private Label _lblConnectionBadge = null!;
 
     // Telemetry strip controls
+    private Panel _telemetryStrip = null!;
     private SignalMeterCard _cardStrength = null!;
     private SignalMeterCard _cardQuality = null!;
     private SignalMeterCard _cardPresent = null!;
@@ -42,8 +53,12 @@ public sealed class MainForm : Form
     // Mode switcher & workspace panels
     private Button _btnModeRadar = null!;
     private Button _btnModeScan = null!;
+    private Button _btnModeFm = null!;
+    private Button _btnModeRng = null!;
     private Panel _panelRadar = null!;
     private Panel _panelScan = null!;
+    private FmRadioPanel _panelFmRadio = null!;
+    private HardwareRngPanel _panelRng = null!;
 
     // Radar mode controls
     private ComboBox _cmbUhfChannel = null!;
@@ -70,9 +85,9 @@ public sealed class MainForm : Form
 
     public MainForm()
     {
-        Text = "BDA Signal Radar — Diagnóstico de Sinal TV Digital (x64)";
-        Size = new Size(1220, 820);
-        MinimumSize = new Size(1020, 680);
+        Text = "BDA Signal Radar — TV Digital, Rádio FM & Hardware RNG (x64)";
+        Size = new Size(1240, 840);
+        MinimumSize = new Size(1040, 700);
         StartPosition = FormStartPosition.CenterScreen;
         BackColor = DarkTheme.BgWindow;
         ForeColor = DarkTheme.TextPrimary;
@@ -82,6 +97,7 @@ public sealed class MainForm : Form
         _pollTimer.Tick += OnPollTimerTick;
 
         _engine.LogEmitted += OnEngineLogEmitted;
+        _fmEngine.LogEmitted += OnEngineLogEmitted;
 
         BuildLayout();
         PopulateInitialSelectors();
@@ -100,16 +116,19 @@ public sealed class MainForm : Form
         {
             Level = LogLevel.Info,
             Stage = "INIT",
-            Message = "BDA Signal Radar iniciado (.NET 8 WinForms x64) — modo diagnóstico puro (sem decodificação A/V)."
+            Message = "BDA Signal Radar iniciado (.NET 8 WinForms x64) — Radar BDA, Varredura UHF, Rádio FM (Áudio) e Hardware RNG (Entropia RF)."
         });
         RefreshDeviceList();
     }
 
     protected override void OnFormClosing(FormClosingEventArgs e)
     {
+        _panelRng?.StopCollectionFromExternal();
+        _panelFmRadio?.StopFmFromExternal();
         StopScanIfRunning();
         _pollTimer.Stop();
         _pollTimer.Dispose();
+        _fmEngine.Dispose();
         _engine.Dispose();
         base.OnFormClosing(e);
     }
@@ -123,13 +142,13 @@ public sealed class MainForm : Form
             Orientation = Orientation.Horizontal,
             SplitterWidth = 5,
             BackColor = DarkTheme.BorderSubtle,
-            Panel1MinSize = 380,
+            Panel1MinSize = 400,
             Panel2MinSize = 140
         };
         Controls.Add(mainSplit);
         Load += (_, _) =>
         {
-            mainSplit.SplitterDistance = Math.Max(420, ClientSize.Height - 205);
+            mainSplit.SplitterDistance = Math.Max(460, ClientSize.Height - 205);
         };
 
         // ---- TOP WORKSPACE CONTAINER ----
@@ -151,18 +170,38 @@ public sealed class MainForm : Form
 
         _panelRadar = BuildRadarPanel();
         _panelScan = BuildScanPanel();
+        _panelFmRadio = new FmRadioPanel(
+            _fmEngine,
+            () => _cmbDevices.SelectedItem as BdaDeviceInfo,
+            () => (_cmbProvider.SelectedItem as NetworkProviderOption)?.Mode ?? NetworkProviderMode.IsdbT6MHz,
+            BeforeStartFmGraph,
+            OnEngineLogEmitted);
+        _panelRng = new HardwareRngPanel(
+            _engine,
+            _fmEngine,
+            () => _cmbDevices.SelectedItem as BdaDeviceInfo,
+            () => (_cmbProvider.SelectedItem as NetworkProviderOption)?.Mode ?? NetworkProviderMode.IsdbT6MHz,
+            EnsureBdaRunningForRng,
+            EnsureFmRunningForRng,
+            OnEngineLogEmitted);
+
         _panelScan.Visible = false;
+        _panelFmRadio.Visible = false;
+        _panelRng.Visible = false;
+
         modeHost.Controls.Add(_panelRadar);
         modeHost.Controls.Add(_panelScan);
+        modeHost.Controls.Add(_panelFmRadio);
+        modeHost.Controls.Add(_panelRng);
 
         var modeTabBar = BuildModeTabBar();
-        var telemetryStrip = BuildTelemetryStrip();
+        _telemetryStrip = BuildTelemetryStrip();
         var topToolbar = BuildTopToolbar();
 
         // Add in reverse dock order so Dock=Top stacks cleanly from top down
         topRoot.Controls.Add(modeHost);
         topRoot.Controls.Add(modeTabBar);
-        topRoot.Controls.Add(telemetryStrip);
+        topRoot.Controls.Add(_telemetryStrip);
         topRoot.Controls.Add(topToolbar);
 
         // ---- BOTTOM LOG PANEL ----
@@ -350,26 +389,38 @@ public sealed class MainForm : Form
 
     private Panel BuildModeTabBar()
     {
-        var bar = new Panel
+        var bar = new FlowLayoutPanel
         {
             Dock = DockStyle.Top,
             Height = 38,
+            FlowDirection = FlowDirection.LeftToRight,
+            WrapContents = false,
             BackColor = DarkTheme.BgWindow,
             Padding = new Padding(0, 4, 0, 0)
         };
 
-        _btnModeRadar = DarkTheme.CreateButton("📈  Modo Radar (Frequência Fixa)", DarkTheme.BgSurface, 260, 32);
-        _btnModeRadar.Location = new Point(0, 4);
-        _btnModeRadar.Click += (_, _) => SwitchMode(isRadar: true);
+        _btnModeRadar = DarkTheme.CreateButton("📈  Modo Radar", DarkTheme.BgSurface, 185, 32);
+        _btnModeRadar.Margin = new Padding(0, 0, 6, 0);
+        _btnModeRadar.Click += (_, _) => SwitchMode(AppMode.Radar);
 
-        _btnModeScan = DarkTheme.CreateButton("🔎  Modo Varredura Rápida (UHF 14–51)", DarkTheme.BgWindow, 290, 32);
-        _btnModeScan.Location = new Point(268, 4);
-        _btnModeScan.Click += (_, _) => SwitchMode(isRadar: false);
+        _btnModeScan = DarkTheme.CreateButton("🔎  Varredura Rápida (14–51)", DarkTheme.BgWindow, 235, 32);
+        _btnModeScan.Margin = new Padding(0, 0, 6, 0);
+        _btnModeScan.Click += (_, _) => SwitchMode(AppMode.Scan);
+
+        _btnModeFm = DarkTheme.CreateButton("📻  Rádio FM (Áudio)", DarkTheme.BgWindow, 195, 32);
+        _btnModeFm.Margin = new Padding(0, 0, 6, 0);
+        _btnModeFm.Click += (_, _) => SwitchMode(AppMode.FmRadio);
+
+        _btnModeRng = DarkTheme.CreateButton("🎲  Hardware RNG (Entropia RF)", DarkTheme.BgWindow, 245, 32);
+        _btnModeRng.Margin = new Padding(0);
+        _btnModeRng.Click += (_, _) => SwitchMode(AppMode.HardwareRng);
 
         bar.Controls.Add(_btnModeRadar);
         bar.Controls.Add(_btnModeScan);
+        bar.Controls.Add(_btnModeFm);
+        bar.Controls.Add(_btnModeRng);
 
-        UpdateModeTabAppearance(isRadar: true);
+        UpdateModeTabAppearance(AppMode.Radar);
         return bar;
     }
 
@@ -790,7 +841,7 @@ public sealed class MainForm : Form
         }
     }
 
-    private bool ConnectTuner()
+    private bool ConnectTuner(bool preferSampleGrabberTap = false, int? overrideFrequencyKHz = null)
     {
         if (_cmbDevices.SelectedItem is not BdaDeviceInfo device)
         {
@@ -803,14 +854,18 @@ public sealed class MainForm : Form
             return false;
         }
 
+        // Release FM audio graph if active so ZT-UB10 is free for BDA TV/Radar/RNG
+        if (_fmEngine.IsRunning)
+            _panelFmRadio.StopFmFromExternal();
+
         var providerOption = _cmbProvider.SelectedItem as NetworkProviderOption ?? NetworkProviderOption.All[0];
-        int initialFreq = (int)_numManualFreq.Value;
+        int initialFreq = overrideFrequencyKHz ?? (int)_numManualFreq.Value;
 
         _pollTimer.Stop();
         ResetPeakHold();
         _signalChart.ClearSamples();
 
-        bool ok = _engine.BuildAndStart(device, providerOption.Mode, initialFreq);
+        bool ok = _engine.BuildAndStart(device, providerOption.Mode, initialFreq, preferSampleGrabberTap);
         UpdateConnectionUi(ok);
 
         if (ok)
@@ -826,11 +881,71 @@ public sealed class MainForm : Form
 
     private void DisconnectTuner()
     {
+        _panelRng.StopCollectionFromExternal();
         StopScanIfRunning();
         _pollTimer.Stop();
         _engine.Teardown();
         UpdateConnectionUi(connected: false);
         ResetTelemetryCardsToIdle();
+    }
+
+    private void BeforeStartFmGraph()
+    {
+        _panelRng.StopCollectionFromExternal();
+        StopScanIfRunning();
+        if (_engine.IsRunning)
+        {
+            _pollTimer.Stop();
+            _engine.Teardown();
+            UpdateConnectionUi(connected: false);
+            ResetTelemetryCardsToIdle();
+        }
+    }
+
+    private bool EnsureBdaRunningForRng(int uhfFrequencyKHz)
+    {
+        StopScanIfRunning();
+        if (_fmEngine.IsRunning)
+            _panelFmRadio.StopFmFromExternal();
+
+        // If already running with raw SampleGrabber tap, just tune to requested empty UHF freq
+        if (_engine.IsRunning && _engine.HasRawSampleTapActive)
+        {
+            _engine.TuneToFrequency(uhfFrequencyKHz, verbose: true);
+            return true;
+        }
+
+        return ConnectTuner(preferSampleGrabberTap: true, overrideFrequencyKHz: uhfFrequencyKHz);
+    }
+
+    private bool EnsureFmRunningForRng(double fmFrequencyMHz)
+    {
+        StopScanIfRunning();
+        if (_engine.IsRunning)
+        {
+            _pollTimer.Stop();
+            _engine.Teardown();
+            UpdateConnectionUi(connected: false);
+            ResetTelemetryCardsToIdle();
+        }
+
+        if (_fmEngine.IsRunning)
+        {
+            _fmEngine.TuneFrequency(fmFrequencyMHz, verbose: true);
+            _panelFmRadio.SyncFrequencyFromExternal(fmFrequencyMHz, running: true);
+            return true;
+        }
+
+        BdaDeviceInfo? dev = _cmbDevices.SelectedItem as BdaDeviceInfo;
+        NetworkProviderMode mode = (_cmbProvider.SelectedItem as NetworkProviderOption)?.Mode ?? NetworkProviderMode.IsdbT6MHz;
+        bool ok = _fmEngine.Start(dev, mode, fmFrequencyMHz);
+        _panelFmRadio.SyncFrequencyFromExternal(fmFrequencyMHz, running: ok);
+        if (ok)
+        {
+            _lblTopology.Text = $"Grafo FM: {_fmEngine.TopologySummary}";
+            _lblTopology.ForeColor = DarkTheme.AccentCyan;
+        }
+        return ok;
     }
 
     private void UpdateConnectionUi(bool connected)
@@ -852,29 +967,39 @@ public sealed class MainForm : Form
             _btnConnect.FlatAppearance.BorderColor = ControlPaint.Light(DarkTheme.AccentBlue, 0.25f);
             _lblConnectionBadge.Text = "● DESCONECTADO";
             _lblConnectionBadge.ForeColor = DarkTheme.TextMuted;
-            _lblTopology.Text = "Grafo: Desconectado";
-            _lblTopology.ForeColor = DarkTheme.TextMuted;
+            _lblTopology.Text = _fmEngine.IsRunning ? $"Grafo FM: {_fmEngine.TopologySummary}" : "Grafo: Desconectado";
+            _lblTopology.ForeColor = _fmEngine.IsRunning ? DarkTheme.AccentCyan : DarkTheme.TextMuted;
             _signalChart.HeaderContextText = "Tuner desconectado — clique em Conectar Tuner para iniciar o radar";
             _signalChart.Invalidate();
         }
     }
 
-    private void SwitchMode(bool isRadar)
+    private void SwitchMode(AppMode mode)
     {
-        _panelRadar.Visible = isRadar;
-        _panelScan.Visible = !isRadar;
-        UpdateModeTabAppearance(isRadar);
+        _currentMode = mode;
+        _panelRadar.Visible = mode == AppMode.Radar;
+        _panelScan.Visible = mode == AppMode.Scan;
+        _panelFmRadio.Visible = mode == AppMode.FmRadio;
+        _panelRng.Visible = mode == AppMode.HardwareRng;
+
+        // Keep TV telemetry strip visible for Radar & Quick Scan; give full vertical room to FM & RNG
+        _telemetryStrip.Visible = mode is AppMode.Radar or AppMode.Scan;
+        UpdateModeTabAppearance(mode);
     }
 
-    private void UpdateModeTabAppearance(bool isRadar)
+    private void UpdateModeTabAppearance(AppMode active)
     {
-        _btnModeRadar.BackColor = isRadar ? DarkTheme.BgSurface : DarkTheme.BgWindow;
-        _btnModeRadar.ForeColor = isRadar ? DarkTheme.AccentCyan : DarkTheme.TextMuted;
-        _btnModeRadar.FlatAppearance.BorderColor = isRadar ? DarkTheme.AccentCyan : DarkTheme.BorderSubtle;
+        StyleTabButton(_btnModeRadar, active == AppMode.Radar);
+        StyleTabButton(_btnModeScan, active == AppMode.Scan);
+        StyleTabButton(_btnModeFm, active == AppMode.FmRadio);
+        StyleTabButton(_btnModeRng, active == AppMode.HardwareRng);
+    }
 
-        _btnModeScan.BackColor = !isRadar ? DarkTheme.BgSurface : DarkTheme.BgWindow;
-        _btnModeScan.ForeColor = !isRadar ? DarkTheme.AccentCyan : DarkTheme.TextMuted;
-        _btnModeScan.FlatAppearance.BorderColor = !isRadar ? DarkTheme.AccentCyan : DarkTheme.BorderSubtle;
+    private static void StyleTabButton(Button btn, bool active)
+    {
+        btn.BackColor = active ? DarkTheme.BgSurface : DarkTheme.BgWindow;
+        btn.ForeColor = active ? DarkTheme.AccentCyan : DarkTheme.TextMuted;
+        btn.FlatAppearance.BorderColor = active ? DarkTheme.AccentCyan : DarkTheme.BorderSubtle;
     }
 
     private void StepUhfChannel(int delta)
@@ -959,8 +1084,9 @@ public sealed class MainForm : Form
 
     private void OnPollTimerTick(object? sender, EventArgs e)
     {
-        if (!_engine.IsRunning || _isScanning) return;
-        PollAndDisplayTelemetry();
+        if (!_engine.IsRunning || _isScanning || _panelRng.IsCollecting) return;
+        if (_currentMode is AppMode.Radar or AppMode.Scan)
+            PollAndDisplayTelemetry();
     }
 
     private SignalTelemetry PollAndDisplayTelemetry()
@@ -1317,7 +1443,7 @@ public sealed class MainForm : Form
         if (_isScanning)
             StopScanIfRunning();
 
-        SwitchMode(isRadar: true);
+        SwitchMode(AppMode.Radar);
 
         _suppressUiEvents = true;
         try

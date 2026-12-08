@@ -42,6 +42,12 @@ public static class BdaGuids
     public static readonly Guid IidBdaDigitalDemodulator = new("EF30F379-985B-4D10-B640-A79D5E04E1E0");
 
     /// <summary>
+    /// Standard PCM 16-bit audio MediaSubType (MEDIASUBTYPE_PCM) and Microsoft DTV-DVD Audio Decoder CLSID.
+    /// </summary>
+    public static readonly Guid MediaSubTypePcm = new("00000001-0000-0010-8000-00AA00389B71");
+    public static readonly Guid ClsidMsDtvDvdAudioDecoder = new("E1F1A0B8-BEEE-490D-BA7C-066C40B5E2B9");
+
+    /// <summary>
     /// DVBSystemType.ISDBTerrestrial = 3 (added in Windows 7 SDK tuner.h, missing from legacy DirectShowLib enum).
     /// </summary>
     public const int DvbSystemTypeIsdbTerrestrial = 3;

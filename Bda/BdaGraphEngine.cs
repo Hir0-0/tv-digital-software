@@ -61,20 +61,27 @@ public sealed class BdaGraphEngine : IDisposable
     public string ActiveTopologySummary { get; private set; } = "Desconectado";
     public bool HasSignalStatisticsInterface => _signalStatsNodes.Count > 0;
     public bool HasDirectFrequencyControl => _frequencyFilterNodes.Count > 0;
+    public bool HasRawSampleTapActive { get; private set; }
+    public AudioSampleTap RawSampleTap { get; } = new() { IsPcm16Bit = false };
 
     public event Action<DiagnosticLogEntry>? LogEmitted;
 
-    public bool BuildAndStart(BdaDeviceInfo device, NetworkProviderMode mode, int initialFrequencyKHz)
+    public bool BuildAndStart(
+        BdaDeviceInfo device,
+        NetworkProviderMode mode,
+        int initialFrequencyKHz,
+        bool preferSampleGrabberTap = false)
     {
         Teardown();
         ResetPollingErrorTracking();
+        RawSampleTap.Reset();
 
         ActiveDevice = device;
         ActiveMode = mode;
         CurrentFrequencyKHz = initialFrequencyKHz;
 
         Log(LogLevel.Info, "GRAPH", "=== Iniciando montagem do grafo BDA mínimo ===");
-        Log(LogLevel.Info, "GRAPH", $"Tuner alvo: \"{device.Name}\" | Modo: {mode} | Freq inicial: {initialFrequencyKHz} kHz (BW=6 MHz)");
+        Log(LogLevel.Info, "GRAPH", $"Tuner alvo: \"{device.Name}\" | Modo: {mode} | Freq inicial: {initialFrequencyKHz} kHz (BW=6 MHz){(preferSampleGrabberTap ? " | Raw SampleTap=ON" : "")}");
 
         try
         {
@@ -141,7 +148,7 @@ public sealed class BdaGraphEngine : IDisposable
             IBaseFilter captureEndpoint = ConnectCaptureFilterOrFallback(device);
 
             // 7. Connect Capture Endpoint -> Minimal Sink (Null Renderer / Sample Grabber discarding data)
-            string sinkName = ConnectMinimalSink(captureEndpoint);
+            string sinkName = ConnectMinimalSink(captureEndpoint, preferSampleGrabberTap);
             if (string.IsNullOrEmpty(sinkName))
             {
                 Log(LogLevel.Error, "SINK", "Não foi possível conectar o filtro de captura a nenhum sink mínimo.");
@@ -378,12 +385,15 @@ public sealed class BdaGraphEngine : IDisposable
     {
         bool wasActive = IsRunning || _graphBuilder != null;
         IsRunning = false;
+        HasRawSampleTapActive = false;
         ActiveTopologySummary = "Desconectado";
         _lastLoggedNodesSignature = string.Empty;
         _forceNextNodesLog = false;
 
         try
         {
+            if (_intermediateSinkFilter is ISampleGrabber sg)
+                _ = sg.SetCallback(null, 1);
             if (_mediaControl != null)
             {
                 int stopHr = _mediaControl.Stop();
@@ -820,8 +830,15 @@ public sealed class BdaGraphEngine : IDisposable
         return _tunerFilter!;
     }
 
-    private string ConnectMinimalSink(IBaseFilter captureEndpoint)
+    private string ConnectMinimalSink(IBaseFilter captureEndpoint, bool preferSampleGrabberTap)
     {
+        HasRawSampleTapActive = false;
+
+        if (preferSampleGrabberTap && TryConnectSampleGrabberToNull(captureEndpoint, out string sgName))
+        {
+            return sgName;
+        }
+
         // Strategy 1: Capture -> Null Renderer directly (lightest possible graph)
         try
         {
@@ -849,37 +866,9 @@ public sealed class BdaGraphEngine : IDisposable
         }
 
         // Strategy 2: Capture -> Sample Grabber (BufferSamples=false, OneShot=false) -> Null Renderer
-        try
+        if (!preferSampleGrabberTap && TryConnectSampleGrabberToNull(captureEndpoint, out string sgFallbackName))
         {
-            var grabberObj = new SampleGrabber();
-            var grabberFilter = (IBaseFilter)grabberObj;
-            var sampleGrabber = (ISampleGrabber)grabberObj;
-            sampleGrabber.SetBufferSamples(false);
-            sampleGrabber.SetOneShot(false);
-
-            var nullRenderer = (IBaseFilter)new NullRenderer();
-
-            int addGrabHr = _graphBuilder!.AddFilter(grabberFilter, "Sample Grabber (Discard)");
-            int addNullHr = _graphBuilder.AddFilter(nullRenderer, "Null Renderer");
-
-            if (addGrabHr >= 0 && addNullHr >= 0 &&
-                TryConnectFilters(captureEndpoint, grabberFilter, "Capture -> SampleGrabber", out _) &&
-                TryConnectFilters(grabberFilter, nullRenderer, "SampleGrabber -> NullRenderer", out int hr2))
-            {
-                _intermediateSinkFilter = grabberFilter;
-                _sinkFilter = nullRenderer;
-                Log(LogLevel.Success, "SINK", "Sample Grabber (modo descarte) + Null Renderer conectados.", hr2);
-                return "Sample Grabber → Null Renderer";
-            }
-
-            _graphBuilder.RemoveFilter(nullRenderer);
-            _graphBuilder.RemoveFilter(grabberFilter);
-            SafeRelease(nullRenderer);
-            SafeRelease(grabberFilter);
-        }
-        catch (Exception ex)
-        {
-            Log(LogLevel.Warning, "SINK", $"Fallback Sample Grabber falhou: {ex.Message}", ex.HResult);
+            return sgFallbackName;
         }
 
         // Strategy 3: Capture -> MPEG-2 Demultiplexer (no mapped PIDs, no video/audio decoders)
@@ -905,6 +894,50 @@ public sealed class BdaGraphEngine : IDisposable
         }
 
         return string.Empty;
+    }
+
+    private bool TryConnectSampleGrabberToNull(IBaseFilter captureEndpoint, out string sinkLabel)
+    {
+        sinkLabel = string.Empty;
+        try
+        {
+            var grabberObj = new SampleGrabber();
+            var grabberFilter = (IBaseFilter)grabberObj;
+            var sampleGrabber = (ISampleGrabber)grabberObj;
+            sampleGrabber.SetBufferSamples(false);
+            sampleGrabber.SetOneShot(false);
+            int cbHr = sampleGrabber.SetCallback(RawSampleTap, 1); // 1 = BufferCB
+
+            var nullRenderer = (IBaseFilter)new NullRenderer();
+
+            int addGrabHr = _graphBuilder!.AddFilter(grabberFilter, "Sample Grabber (Raw Tap)");
+            int addNullHr = _graphBuilder.AddFilter(nullRenderer, "Null Renderer");
+
+            if (addGrabHr >= 0 && addNullHr >= 0 &&
+                TryConnectFilters(captureEndpoint, grabberFilter, "Capture -> SampleGrabber", out _) &&
+                TryConnectFilters(grabberFilter, nullRenderer, "SampleGrabber -> NullRenderer", out int hr2))
+            {
+                _intermediateSinkFilter = grabberFilter;
+                _sinkFilter = nullRenderer;
+                HasRawSampleTapActive = cbHr >= 0;
+                Log(LogLevel.Success, "SINK",
+                    $"Sample Grabber (tap bruto BufferCB HR=0x{cbHr:X8}) + Null Renderer conectados.", hr2);
+                sinkLabel = "Sample Grabber → Null Renderer";
+                return true;
+            }
+
+            sampleGrabber.SetCallback(null, 1);
+            _graphBuilder.RemoveFilter(nullRenderer);
+            _graphBuilder.RemoveFilter(grabberFilter);
+            SafeRelease(nullRenderer);
+            SafeRelease(grabberFilter);
+        }
+        catch (Exception ex)
+        {
+            Log(LogLevel.Warning, "SINK", $"Sample Grabber falhou: {ex.Message}", ex.HResult);
+        }
+
+        return false;
     }
 
     private void DiscoverControlNodes()
