@@ -1135,6 +1135,7 @@ public sealed class MainForm : Form
                 bool anyPresent = false;
                 bool anyLocked = false;
                 int samples = 0;
+                SignalTelemetry? bestSample = null;
 
                 int elapsed = 0;
                 while (elapsed < ScanDwellMs)
@@ -1143,8 +1144,16 @@ public sealed class MainForm : Form
                     await Task.Delay(ScanSampleStepMs, ct);
                     elapsed += ScanSampleStepMs;
 
-                    SignalTelemetry sample = _engine.ReadTelemetry();
+                    SignalTelemetry sample = _engine.ReadTelemetry(suppressAutoLog: true);
                     samples++;
+
+                    if (bestSample == null ||
+                        sample.SignalLocked && !bestSample.SignalLocked ||
+                        sample.QualityPercent > bestSample.QualityPercent ||
+                        (sample.QualityPercent == bestSample.QualityPercent && sample.NormalizedStrengthPercent >= bestSample.NormalizedStrengthPercent))
+                    {
+                        bestSample = sample;
+                    }
 
                     if (sample.QualityPercent > peakQuality)
                         peakQuality = sample.QualityPercent;
@@ -1179,6 +1188,10 @@ public sealed class MainForm : Form
                 };
 
                 _scanResults.Add(result);
+                string nodesDetail = bestSample != null && bestSample.NodeReadings.Count > 0
+                    ? $" || {bestSample.FormatNodesSummary()}"
+                    : string.Empty;
+
                 if (result.IsDetected)
                 {
                     detectedCount++;
@@ -1186,9 +1199,18 @@ public sealed class MainForm : Form
                     {
                         Level = LogLevel.Success,
                         Stage = "SCAN",
-                        Message = $"CH {result.Channel:D2} ({result.FrequencyKHz} kHz): Qualidade Pico={result.PeakQualityPercent}% | Força={SignalTelemetry.FormatRawStrength(result.PeakRawStrength)} | Present={result.AnySignalPresent} | Lock={result.AnySignalLocked}",
+                        Message = $"CH {result.Channel:D2} ({result.FrequencyKHz} kHz): Qualidade Pico={result.PeakQualityPercent}% | Força={SignalTelemetry.FormatRawStrength(result.PeakRawStrength)} | Present={result.AnySignalPresent} | Lock={result.AnySignalLocked}{nodesDetail}",
                         HResult = tuneHr,
                         HResultName = HResultHelper.GetName(tuneHr)
+                    });
+                }
+                else if (!string.IsNullOrEmpty(nodesDetail))
+                {
+                    AppendLog(new DiagnosticLogEntry
+                    {
+                        Level = LogLevel.Debug,
+                        Stage = "NODES",
+                        Message = $"CH {result.Channel:D2} ({result.FrequencyKHz} kHz) | {bestSample!.FormatNodesSummary()}"
                     });
                 }
 

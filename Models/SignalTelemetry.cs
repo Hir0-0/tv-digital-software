@@ -1,6 +1,44 @@
 namespace BdaSignalRadar.Models;
 
 /// <summary>
+/// Telemetry reading from an individual BDA topology control node (e.g., Node #0 RF Tuner vs Node #1 Demodulator).
+/// </summary>
+public sealed class NodeSignalReading
+{
+    public required string FilterLabel { get; init; }
+    public required int NodeId { get; init; }
+    public int RawStrength { get; init; }
+    public double NormalizedStrengthPercent { get; init; }
+    public int QualityPercent { get; init; }
+    public bool SignalPresent { get; init; }
+    public bool SignalLocked { get; init; }
+    public int StrengthHResult { get; init; }
+    public int QualityHResult { get; init; }
+    public int PresentHResult { get; init; }
+    public int LockedHResult { get; init; }
+
+    public string NodeTag => NodeId >= 0 ? $"Nó #{NodeId}" : $"{FilterLabel}(Direto)";
+
+    public string FormatCompact()
+    {
+        string strPart = StrengthHResult >= 0
+            ? $"{NormalizedStrengthPercent:F0}%({RawStrength})"
+            : $"ERR(0x{StrengthHResult:X8})";
+        string qualPart = QualityHResult >= 0
+            ? $"{QualityPercent}%"
+            : $"ERR(0x{QualityHResult:X8})";
+        string presPart = PresentHResult >= 0
+            ? (SignalPresent ? "1" : "0")
+            : "ERR";
+        string lockPart = LockedHResult >= 0
+            ? (SignalLocked ? "1" : "0")
+            : "ERR";
+
+        return $"{NodeTag}[Força={strPart}, Qual={qualPart}, Pres={presPart}, Lock={lockPart}]";
+    }
+}
+
+/// <summary>
 /// Single telemetry snapshot polled from IBDA_SignalStatistics every 200 ms.
 /// </summary>
 public sealed class SignalTelemetry
@@ -34,6 +72,16 @@ public sealed class SignalTelemetry
     public int LockedHResult { get; init; }
 
     /// <summary>
+    /// Individual readings from each discovered IBDA_SignalStatistics control node (e.g., Nó #0 and Nó #1).
+    /// </summary>
+    public IReadOnlyList<NodeSignalReading> NodeReadings { get; init; } = [];
+
+    public string FormatNodesSummary() =>
+        NodeReadings.Count == 0
+            ? "(sem nós IBDA_SignalStatistics)"
+            : string.Join(" | ", NodeReadings.Select(n => n.FormatCompact()));
+
+    /// <summary>
     /// Converts typical BDA driver SignalStrength scales into a 0..100 plotting value while
     /// keeping the original raw integer visible in telemetry cards and logs.
     /// </summary>
@@ -47,7 +95,7 @@ public sealed class SignalTelemetry
         if (rawStrength < 0 && rawStrength >= -120)
             return Math.Clamp((rawStrength + 100.0) / 80.0 * 100.0, 0.0, 100.0);
 
-        // Case 3: Driver reports negative micro-dBm / milli-dBm (e.g. -95000 to -20000 or -9500 to -2000)
+        // Case 3: Driver reports negative centi-dBm / milli-dBm (e.g. -95000 to -20000 or -9500 to -2000)
         if (rawStrength < -120 && rawStrength >= -12000)
         {
             double dbm = rawStrength / 100.0;

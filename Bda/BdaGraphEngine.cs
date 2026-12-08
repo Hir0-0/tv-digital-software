@@ -13,6 +13,22 @@ namespace BdaSignalRadar.Bda;
 /// </summary>
 public sealed class BdaGraphEngine : IDisposable
 {
+    private sealed class SignalStatsNodeEntry
+    {
+        public required string FilterLabel { get; init; }
+        public required int NodeId { get; init; }
+        public required IBDA_SignalStatistics Stats { get; init; }
+        public required bool IsFilterItself { get; init; }
+    }
+
+    private sealed class ControlNodeEntry<T> where T : class
+    {
+        public required string FilterLabel { get; init; }
+        public required int NodeId { get; init; }
+        public required T Interface { get; init; }
+        public required bool IsFilterItself { get; init; }
+    }
+
     private IFilterGraph2? _graphBuilder;
     private IMediaControl? _mediaControl;
     private IBaseFilter? _networkProviderFilter;
@@ -22,7 +38,10 @@ public sealed class BdaGraphEngine : IDisposable
     private IBaseFilter? _captureFilter;
     private IBaseFilter? _intermediateSinkFilter; // SampleGrabber if used
     private IBaseFilter? _sinkFilter;             // NullRenderer or MPEG2Demux fallback
-    private readonly List<IBDA_SignalStatistics> _signalStatsNodes = [];
+
+    private readonly List<SignalStatsNodeEntry> _signalStatsNodes = [];
+    private readonly List<ControlNodeEntry<IBDA_FrequencyFilter>> _frequencyFilterNodes = [];
+    private readonly List<ControlNodeEntry<IBDA_AutoDemodulate>> _autoDemodNodes = [];
 
     private bool _disposed;
     private int? _lastStrengthErrHr;
@@ -30,12 +49,18 @@ public sealed class BdaGraphEngine : IDisposable
     private int? _lastPresentErrHr;
     private int? _lastLockedErrHr;
 
+    // Track per-node log throttling so Nó #0 / Nó #1 appear cleanly on tune or value change
+    private string _lastLoggedNodesSignature = string.Empty;
+    private DateTime _lastNodesLogTime = DateTime.MinValue;
+    private bool _forceNextNodesLog;
+
     public bool IsRunning { get; private set; }
     public int CurrentFrequencyKHz { get; private set; }
     public BdaDeviceInfo? ActiveDevice { get; private set; }
     public NetworkProviderMode ActiveMode { get; private set; }
     public string ActiveTopologySummary { get; private set; } = "Desconectado";
     public bool HasSignalStatisticsInterface => _signalStatsNodes.Count > 0;
+    public bool HasDirectFrequencyControl => _frequencyFilterNodes.Count > 0;
 
     public event Action<DiagnosticLogEntry>? LogEmitted;
 
@@ -48,7 +73,7 @@ public sealed class BdaGraphEngine : IDisposable
         ActiveMode = mode;
         CurrentFrequencyKHz = initialFrequencyKHz;
 
-        Log(LogLevel.Info, "GRAPH", $"=== Iniciando montagem do grafo BDA mínimo ===");
+        Log(LogLevel.Info, "GRAPH", "=== Iniciando montagem do grafo BDA mínimo ===");
         Log(LogLevel.Info, "GRAPH", $"Tuner alvo: \"{device.Name}\" | Modo: {mode} | Freq inicial: {initialFrequencyKHz} kHz (BW=6 MHz)");
 
         try
@@ -58,46 +83,64 @@ public sealed class BdaGraphEngine : IDisposable
             _mediaControl = (IMediaControl)_graphBuilder;
             Log(LogLevel.Success, "GRAPH", "FilterGraph criado (IFilterGraph2 + IMediaControl).", 0);
 
-            // 2. Create Tuning Space + Network Provider
-            if (!CreateTuningSpaceAndNetworkProvider(mode, initialFrequencyKHz))
+            // 2. Create Tuning Space + Network Provider (with proper ISDB-T / DVB-T setup & SystemTuningSpaces fallback)
+            if (!CreateTuningSpaceAndNetworkProvider(mode, initialFrequencyKHz, out bool deferredTuningSpace))
             {
                 Teardown();
                 return false;
             }
 
-            // 3. Submit initial Tune Request before connecting Generic Network Provider
-            int initTuneHr = SubmitTuneRequestInternal(initialFrequencyKHz, verbose: true);
-            if (initTuneHr < 0)
-            {
-                Log(LogLevel.Warning, "TUNE",
-                    "put_TuneRequest inicial retornou erro antes de conectar o tuner (alguns drivers exigem grafo conectado primeiro; continuando montagem).",
-                    initTuneHr);
-            }
-
-            // 4. Add selected BDA Network Tuner Filter
+            // 3. Add selected BDA Network Tuner Filter
             if (!AddSelectedTunerFilter(device))
             {
                 Teardown();
                 return false;
             }
 
-            // 5. Inspect ITunerCap (diagnostic gold for ZT-UB10 ISDB-T vs DVB-T verification)
+            // 4. Inspect ITunerCap (diagnostic gold for ZT-UB10 ISDB-T vs DVB-T verification)
             LogTunerCapabilities(_tunerFilter!);
 
-            // 6. Connect Network Provider -> Tuner Filter
+            // 5. Connect Network Provider -> Tuner Filter
             if (!TryConnectFilters(_networkProviderFilter!, _tunerFilter!, "NetworkProvider -> Tuner", out int npConnHr))
             {
-                Log(LogLevel.Error, "CONNECT",
-                    "Falha ao conectar Network Provider ao Tuner. Tente alternar o modo entre ISDB-T (6 MHz) e DVB-T Genérico (6 MHz).",
-                    npConnHr);
-                Teardown();
-                return false;
+                // Some legacy DVB-T Network Providers require an initial TuneRequest before pin connection
+                if (mode == NetworkProviderMode.DvbTGeneric6MHz && !deferredTuningSpace)
+                {
+                    Log(LogLevel.Warning, "CONNECT",
+                        "Conexão direta NP -> Tuner falhou; submetendo TuneRequest inicial e tentando reconectar...",
+                        npConnHr);
+                    _ = SubmitNetworkProviderTuneRequest(initialFrequencyKHz, verbose: true);
+                    if (!TryConnectFilters(_networkProviderFilter!, _tunerFilter!, "NetworkProvider -> Tuner (Retry)", out npConnHr))
+                    {
+                        Log(LogLevel.Error, "CONNECT",
+                            "Falha ao conectar Network Provider ao Tuner. Tente alternar entre ISDB-T (6 MHz) e DVB-T Genérico (6 MHz).",
+                            npConnHr);
+                        Teardown();
+                        return false;
+                    }
+                }
+                else
+                {
+                    Log(LogLevel.Error, "CONNECT",
+                        "Falha ao conectar Network Provider ao Tuner. Tente alternar entre ISDB-T (6 MHz) e DVB-T Genérico (6 MHz).",
+                        npConnHr);
+                    Teardown();
+                    return false;
+                }
             }
 
-            // 7. Find & Connect BDA Receiver / Capture Filter (or detect single-filter integrated tuner)
+            // If put_TuningSpace was deferred until after connecting the tuner, apply it now
+            if (deferredTuningSpace && _tuner != null && _tuningSpace != null)
+            {
+                int postConnTsHr = _tuner.put_TuningSpace(_tuningSpace);
+                Log(postConnTsHr >= 0 ? LogLevel.Success : LogLevel.Warning, "NETPROV",
+                    "ITuner.put_TuningSpace() pós-conexão com Tuner.", postConnTsHr);
+            }
+
+            // 6. Find & Connect BDA Receiver / Capture Filter (or detect single-filter integrated tuner)
             IBaseFilter captureEndpoint = ConnectCaptureFilterOrFallback(device);
 
-            // 8. Connect Capture Endpoint -> Minimal Sink (Null Renderer / Sample Grabber discarding data)
+            // 7. Connect Capture Endpoint -> Minimal Sink (Null Renderer / Sample Grabber discarding data)
             string sinkName = ConnectMinimalSink(captureEndpoint);
             if (string.IsNullOrEmpty(sinkName))
             {
@@ -106,10 +149,10 @@ public sealed class BdaGraphEngine : IDisposable
                 return false;
             }
 
-            // 9. Discover IBDA_SignalStatistics via IBDA_Topology
-            DiscoverSignalStatistics();
+            // 8. Discover ALL BDA control nodes via IBDA_Topology (SignalStatistics, FrequencyFilter, AutoDemodulate)
+            DiscoverControlNodes();
 
-            // 10. Start Graph (IMediaControl.Run)
+            // 9. Start Graph (IMediaControl.Run)
             int runHr = _mediaControl.Run();
             if (runHr < 0)
             {
@@ -124,26 +167,21 @@ public sealed class BdaGraphEngine : IDisposable
                     : "IMediaControl.Run() concluído — tuner ativo.",
                 runHr);
 
-            // 11. Re-apply initial frequency now that graph is Running
-            int postRunTuneHr = SubmitTuneRequestInternal(initialFrequencyKHz, verbose: true);
-            if (postRunTuneHr < 0)
+            // Some drivers only expose control nodes after IMediaControl.Run()
+            if (_signalStatsNodes.Count == 0 || _frequencyFilterNodes.Count == 0)
             {
-                Log(LogLevel.Warning, "TUNE",
-                    "Driver recusou ou retornou erro no put_TuneRequest pós-Run (verifique HRESULT acima).",
-                    postRunTuneHr);
+                Log(LogLevel.Info, "TOPOLOGY", "Reverificando nós IBDA_Topology após IMediaControl.Run()...");
+                DiscoverControlNodes();
             }
 
-            // Some drivers only expose IBDA_SignalStatistics control nodes after Run()
-            if (_signalStatsNodes.Count == 0)
-            {
-                Log(LogLevel.Info, "STATS", "Reverificando IBDA_Topology após IMediaControl.Run()...");
-                DiscoverSignalStatistics();
-            }
+            // 10. Tune to initial frequency (both Network Provider TuneRequest and direct IBDA_FrequencyFilter commit)
+            IsRunning = true;
+            _forceNextNodesLog = true;
+            _ = TuneToFrequency(initialFrequencyKHz, verbose: true);
 
             string capLabel = _captureFilter != null ? "Capture" : "Tuner(Integrado)";
             string npLabel = mode == NetworkProviderMode.IsdbT6MHz ? "MS NetworkProvider (ISDB-T)" : "DVBT NetworkProvider";
             ActiveTopologySummary = $"{npLabel} → {device.Name} → {capLabel} → {sinkName}";
-            IsRunning = true;
 
             Log(LogLevel.Success, "GRAPH", $"Grafo BDA ativo: {ActiveTopologySummary}");
             return true;
@@ -159,19 +197,60 @@ public sealed class BdaGraphEngine : IDisposable
     public int TuneToFrequency(int frequencyKHz, bool verbose = true)
     {
         CurrentFrequencyKHz = frequencyKHz;
-        if (!IsRunning || _tuner == null || _tuningSpace == null)
+        if (!IsRunning)
         {
             const int wrongState = unchecked((int)0x80040227);
             Log(LogLevel.Warning, "TUNE", "Grafo BDA não está ativo — impossível sintonizar.", wrongState);
             return wrongState;
         }
 
-        return SubmitTuneRequestInternal(frequencyKHz, verbose);
+        _forceNextNodesLog = true;
+
+        // 1. Standard BDA TuneRequest via Network Provider (ITuner)
+        int npHr = SubmitNetworkProviderTuneRequest(frequencyKHz, verbose);
+
+        // 2. Direct hardware frequency/bandwidth commit via IBDA_DeviceControl + IBDA_FrequencyFilter.
+        // Essential when using Generic Network Provider without TIF in a minimal Null Renderer graph,
+        // ensuring the RF synthesizer physically tunes to every UHF channel during Radar & Scan.
+        int hwHr = ApplyDirectHardwareFrequency(frequencyKHz, verbose);
+
+        return hwHr >= 0 ? hwHr : npHr;
     }
 
-    public SignalTelemetry ReadTelemetry()
+    public SignalTelemetry ReadTelemetry(bool logNodesSnapshot = false, bool suppressAutoLog = false)
     {
+        var nodeReadings = new List<NodeSignalReading>(_signalStatsNodes.Count);
+
+        // Poll EVERY discovered IBDA_SignalStatistics node independently (e.g. Nó #0 RF Tuner AND Nó #1 Demodulator)
+        foreach (var entry in _signalStatsNodes)
+        {
+            int hrS = entry.Stats.get_SignalStrength(out int rawS);
+            int hrQ = entry.Stats.get_SignalQuality(out int rawQ);
+            int hrP = entry.Stats.get_SignalPresent(out bool nodePres);
+            int hrL = entry.Stats.get_SignalLocked(out bool nodeLocked);
+
+            int clampedQ = hrQ >= 0 ? Math.Clamp(rawQ, 0, 100) : 0;
+            double normS = hrS >= 0 ? SignalTelemetry.NormalizeStrength(rawS) : 0.0;
+
+            nodeReadings.Add(new NodeSignalReading
+            {
+                FilterLabel = entry.FilterLabel,
+                NodeId = entry.NodeId,
+                RawStrength = hrS >= 0 ? rawS : 0,
+                NormalizedStrengthPercent = normS,
+                QualityPercent = clampedQ,
+                SignalPresent = hrP >= 0 && nodePres,
+                SignalLocked = hrL >= 0 && nodeLocked,
+                StrengthHResult = hrS,
+                QualityHResult = hrQ,
+                PresentHResult = hrP,
+                LockedHResult = hrL
+            });
+        }
+
+        // Aggregate across nodes without letting a dummy/zero Nó #0 mask real Demodulator values on Nó #1
         int rawStrength = 0;
+        double normStrength = 0.0;
         int quality = 0;
         bool present = false;
         bool locked = false;
@@ -181,42 +260,66 @@ public sealed class BdaGraphEngine : IDisposable
         int hrPresent = unchecked((int)0x80004002);
         int hrLocked = unchecked((int)0x80004002);
 
-        if (_signalStatsNodes.Count > 0)
+        bool hasValidStrength = false;
+        bool hasValidQuality = false;
+
+        foreach (var nr in nodeReadings)
         {
-            // Query across discovered IBDA_SignalStatistics nodes (some tuners split Strength on RF node & Quality/Lock on Demod node)
-            foreach (var stats in _signalStatsNodes)
+            if (nr.StrengthHResult >= 0)
             {
-                if (hrStrength < 0)
+                // Prefer non-zero signal strength; if multiple nodes report non-zero, prefer stronger / later (demod) node
+                if (!hasValidStrength ||
+                    (rawStrength == 0 && nr.RawStrength != 0) ||
+                    (nr.RawStrength != 0 && nr.NormalizedStrengthPercent >= normStrength))
                 {
-                    int hr = stats.get_SignalStrength(out int s);
-                    if (hr >= 0) { hrStrength = hr; rawStrength = s; }
-                    else { hrStrength = hr; }
+                    hasValidStrength = true;
+                    hrStrength = nr.StrengthHResult;
+                    rawStrength = nr.RawStrength;
+                    normStrength = nr.NormalizedStrengthPercent;
                 }
+            }
+            else if (!hasValidStrength)
+            {
+                hrStrength = nr.StrengthHResult;
+            }
 
-                if (hrQuality < 0)
+            if (nr.QualityHResult >= 0)
+            {
+                // Prefer higher quality (or demodulator node on tie)
+                if (!hasValidQuality || nr.QualityPercent >= quality)
                 {
-                    int hr = stats.get_SignalQuality(out int q);
-                    if (hr >= 0) { hrQuality = hr; quality = q; }
-                    else { hrQuality = hr; }
+                    hasValidQuality = true;
+                    hrQuality = nr.QualityHResult;
+                    quality = nr.QualityPercent;
                 }
+            }
+            else if (!hasValidQuality)
+            {
+                hrQuality = nr.QualityHResult;
+            }
 
-                if (hrPresent < 0)
-                {
-                    int hr = stats.get_SignalPresent(out bool p);
-                    if (hr >= 0) { hrPresent = hr; present = p; }
-                    else { hrPresent = hr; }
-                }
+            if (nr.PresentHResult >= 0)
+            {
+                hrPresent = nr.PresentHResult;
+                if (nr.SignalPresent) present = true;
+            }
+            else if (hrPresent < 0)
+            {
+                hrPresent = nr.PresentHResult;
+            }
 
-                if (hrLocked < 0)
-                {
-                    int hr = stats.get_SignalLocked(out bool l);
-                    if (hr >= 0) { hrLocked = hr; locked = l; }
-                    else { hrLocked = hr; }
-                }
+            if (nr.LockedHResult >= 0)
+            {
+                hrLocked = nr.LockedHResult;
+                if (nr.SignalLocked) locked = true;
+            }
+            else if (hrLocked < 0)
+            {
+                hrLocked = nr.LockedHResult;
             }
         }
 
-        // Secondary fallback for SignalStrength via ITuner.get_SignalStrength if IBDA_SignalStatistics failed
+        // Secondary fallback for SignalStrength via ITuner.get_SignalStrength if IBDA_SignalStatistics failed on all nodes
         if (hrStrength < 0 && _tuner != null)
         {
             int fallbackHr = _tuner.get_SignalStrength(out int tunerStrength);
@@ -224,6 +327,7 @@ public sealed class BdaGraphEngine : IDisposable
             {
                 hrStrength = fallbackHr;
                 rawStrength = tunerStrength;
+                normStrength = SignalTelemetry.NormalizeStrength(tunerStrength);
             }
         }
 
@@ -232,24 +336,42 @@ public sealed class BdaGraphEngine : IDisposable
         LogPollingErrorOnce(ref _lastPresentErrHr, hrPresent, "get_SignalPresent");
         LogPollingErrorOnce(ref _lastLockedErrHr, hrLocked, "get_SignalLocked");
 
-        int clampedQuality = Math.Clamp(quality, 0, 100);
         var matchedChannel = UhfChannel.FindByFrequency(CurrentFrequencyKHz);
-
-        return new SignalTelemetry
+        var telemetry = new SignalTelemetry
         {
             Timestamp = DateTime.Now,
             FrequencyKHz = CurrentFrequencyKHz,
             ChannelNumber = matchedChannel?.Number,
             RawStrength = rawStrength,
-            NormalizedStrengthPercent = SignalTelemetry.NormalizeStrength(rawStrength),
-            QualityPercent = clampedQuality,
+            NormalizedStrengthPercent = normStrength,
+            QualityPercent = quality,
             SignalPresent = present,
             SignalLocked = locked,
             StrengthHResult = hrStrength,
             QualityHResult = hrQuality,
             PresentHResult = hrPresent,
-            LockedHResult = hrLocked
+            LockedHResult = hrLocked,
+            NodeReadings = nodeReadings
         };
+
+        if (nodeReadings.Count > 0 && !suppressAutoLog)
+        {
+            string signature = $"{CurrentFrequencyKHz}:{telemetry.FormatNodesSummary()}";
+            bool changed = !string.Equals(signature, _lastLoggedNodesSignature, StringComparison.Ordinal);
+            bool intervalElapsed = (DateTime.Now - _lastNodesLogTime).TotalMilliseconds >= 1000;
+
+            if (logNodesSnapshot || _forceNextNodesLog || (changed && intervalElapsed))
+            {
+                _forceNextNodesLog = false;
+                _lastLoggedNodesSignature = signature;
+                _lastNodesLogTime = DateTime.Now;
+
+                string chPart = matchedChannel != null ? $"CH {matchedChannel.Number:D2} " : string.Empty;
+                Log(LogLevel.Debug, "NODES", $"{chPart}({CurrentFrequencyKHz} kHz) | {telemetry.FormatNodesSummary()}");
+            }
+        }
+
+        return telemetry;
     }
 
     public void Teardown()
@@ -257,6 +379,8 @@ public sealed class BdaGraphEngine : IDisposable
         bool wasActive = IsRunning || _graphBuilder != null;
         IsRunning = false;
         ActiveTopologySummary = "Desconectado";
+        _lastLoggedNodesSignature = string.Empty;
+        _forceNextNodesLog = false;
 
         try
         {
@@ -272,12 +396,7 @@ public sealed class BdaGraphEngine : IDisposable
             Log(LogLevel.Warning, "TEARDOWN", $"Aviso ao parar grafo: {ex.Message}", ex.HResult);
         }
 
-        foreach (var node in _signalStatsNodes)
-        {
-            if (!ReferenceEquals(node, _tunerFilter) && !ReferenceEquals(node, _captureFilter))
-                SafeRelease(node);
-        }
-        _signalStatsNodes.Clear();
+        ReleaseControlNodes();
 
         SafeRelease(ref _sinkFilter);
         SafeRelease(ref _intermediateSinkFilter);
@@ -293,48 +412,48 @@ public sealed class BdaGraphEngine : IDisposable
             Log(LogLevel.Info, "TEARDOWN", "Recursos COM do grafo BDA liberados.");
     }
 
-    private bool CreateTuningSpaceAndNetworkProvider(NetworkProviderMode mode, int initialFrequencyKHz)
+    private void ReleaseControlNodes()
     {
-        // Create DVBTuningSpace (used by Windows for both DVB-T and ISDB-T)
-        _tuningSpace = (IDVBTuningSpace2)new DVBTuningSpace();
+        // Control nodes can share the same COM RCW across interfaces (e.g., FreqFilter & SignalStats on Node #0)
+        var releasedObjects = new HashSet<object>(ReferenceEqualityComparer.Instance);
 
+        void ReleaseIfOwned(object obj, bool isFilterItself)
+        {
+            if (isFilterItself || ReferenceEquals(obj, _tunerFilter) || ReferenceEquals(obj, _captureFilter))
+                return;
+            if (releasedObjects.Add(obj))
+                SafeRelease(obj);
+        }
+
+        foreach (var n in _signalStatsNodes) ReleaseIfOwned(n.Stats, n.IsFilterItself);
+        _signalStatsNodes.Clear();
+
+        foreach (var n in _frequencyFilterNodes) ReleaseIfOwned(n.Interface, n.IsFilterItself);
+        _frequencyFilterNodes.Clear();
+
+        foreach (var n in _autoDemodNodes) ReleaseIfOwned(n.Interface, n.IsFilterItself);
+        _autoDemodNodes.Clear();
+    }
+
+    private bool CreateTuningSpaceAndNetworkProvider(
+        NetworkProviderMode mode,
+        int initialFrequencyKHz,
+        out bool deferredTuningSpace)
+    {
+        deferredTuningSpace = false;
+
+        // 1. Build & configure TuningSpace (explicitly setting UniqueName, FriendlyName, NetworkType, SystemType, DefaultLocator)
+        _tuningSpace = BuildConfiguredTuningSpace(mode, initialFrequencyKHz);
+        if (_tuningSpace == null)
+        {
+            Log(LogLevel.Error, "TUNINGSPACE", "Falha ao instanciar DVBTuningSpace.");
+            return false;
+        }
+
+        // 2. Instantiate Network Provider filter
         if (mode == NetworkProviderMode.IsdbT6MHz)
         {
-            CheckLogHr("TUNINGSPACE", "put_UniqueName(ISDB-T)", _tuningSpace.put_UniqueName("BDA Signal Radar ISDB-T"));
-            CheckLogHr("TUNINGSPACE", "put_FriendlyName(ISDB-T 6 MHz)", _tuningSpace.put_FriendlyName("ISDB-T (6 MHz)"));
-            CheckLogHr("TUNINGSPACE", $"put__NetworkType(ISDB-T {BdaGuids.IsdbTNetworkType:B})",
-                _tuningSpace.put__NetworkType(BdaGuids.IsdbTNetworkType));
-            CheckLogHr("TUNINGSPACE", "put_SystemType(ISDBTerrestrial=3)",
-                _tuningSpace.put_SystemType((DVBSystemType)BdaGuids.DvbSystemTypeIsdbTerrestrial));
-            CheckLogHr("TUNINGSPACE", "put_NetworkID(-1)", _tuningSpace.put_NetworkID(-1));
-        }
-        else
-        {
-            CheckLogHr("TUNINGSPACE", "put_UniqueName(DVB-T)", _tuningSpace.put_UniqueName("BDA Signal Radar DVB-T"));
-            CheckLogHr("TUNINGSPACE", "put_FriendlyName(DVB-T Genérico 6 MHz)", _tuningSpace.put_FriendlyName("DVB-T Genérico (6 MHz)"));
-            CheckLogHr("TUNINGSPACE", $"put__NetworkType(DVB-T {BdaGuids.ClsidDvbTNetworkProvider:B})",
-                _tuningSpace.put__NetworkType(BdaGuids.ClsidDvbTNetworkProvider));
-            CheckLogHr("TUNINGSPACE", "put_SystemType(DVB_Terrestrial=1)",
-                _tuningSpace.put_SystemType(DVBSystemType.Terrestrial));
-            CheckLogHr("TUNINGSPACE", "put_NetworkID(-1)", _tuningSpace.put_NetworkID(-1));
-        }
-
-        // Attach default 6 MHz terrestrial locator
-        var defaultLocator = CreateTerrestrialLocator(initialFrequencyKHz, verbose: true);
-        try
-        {
-            int hrLoc = _tuningSpace.put_DefaultLocator(defaultLocator);
-            CheckLogHr("TUNINGSPACE", "put_DefaultLocator(DVBTLocator, BW=6 MHz)", hrLoc);
-        }
-        finally
-        {
-            SafeRelease(defaultLocator);
-        }
-
-        // Instantiate appropriate Network Provider filter
-        if (mode == NetworkProviderMode.IsdbT6MHz)
-        {
-            if (!InstantiateNetworkProvider(BdaGuids.ClsidNetworkProvider, "Microsoft Network Provider (Generic/ISDB-T)"))
+            if (!InstantiateNetworkProvider(BdaGuids.ClsidNetworkProvider, "Microsoft Network Provider (ISDB-T)"))
             {
                 Log(LogLevel.Error, "NETPROV",
                     "Microsoft Network Provider ({B2F3A67C-...}) indisponível. Tente o modo DVB-T Genérico (6 MHz).");
@@ -360,15 +479,181 @@ public sealed class BdaGraphEngine : IDisposable
             return false;
         }
 
+        // 3. Apply put_TuningSpace
         int tsHr = _tuner.put_TuningSpace(_tuningSpace);
-        if (tsHr < 0)
+        if (tsHr >= 0)
         {
-            Log(LogLevel.Error, "NETPROV", "ITuner.put_TuningSpace() recusado pelo Network Provider.", tsHr);
-            return false;
+            Log(LogLevel.Success, "NETPROV", "ITuner.put_TuningSpace() aceito.", tsHr);
+            return true;
         }
 
-        Log(LogLevel.Success, "NETPROV", "ITuner.put_TuningSpace() aceito.", tsHr);
+        Log(LogLevel.Warning, "NETPROV",
+            "ITuner.put_TuningSpace() recusou o TuningSpace criado manualmente; buscando TuningSpace nativo em SystemTuningSpaces...",
+            tsHr);
+
+        // Fallback 1: Use OS-registered SystemTuningSpaces ("ISDB-T" / "DVB-T")
+        Guid targetNetworkGuid = mode == NetworkProviderMode.IsdbT6MHz
+            ? BdaGuids.IsdbTNetworkType
+            : BdaGuids.ClsidDvbTNetworkProvider;
+        string targetName = mode == NetworkProviderMode.IsdbT6MHz ? "ISDB-T" : "DVB-T";
+
+        IDVBTuningSpace2? sysTs = TryFindSystemTuningSpace(targetNetworkGuid, targetName);
+        if (sysTs != null)
+        {
+            SafeRelease(ref _tuningSpace);
+            _tuningSpace = sysTs;
+            tsHr = _tuner.put_TuningSpace(_tuningSpace);
+            if (tsHr >= 0)
+            {
+                Log(LogLevel.Success, "NETPROV",
+                    $"ITuner.put_TuningSpace() aceito usando SystemTuningSpaces[\"{targetName}\"].", tsHr);
+                return true;
+            }
+
+            Log(LogLevel.Warning, "NETPROV",
+                $"ITuner.put_TuningSpace() com SystemTuningSpaces[\"{targetName}\"] também retornou erro.", tsHr);
+        }
+
+        // Fallback 2: Allow connecting NetworkProvider -> Tuner first and retrying put_TuningSpace afterward
+        Log(LogLevel.Warning, "NETPROV",
+            "Adiando ITuner.put_TuningSpace() para após a conexão com o filtro Tuner (compatibilidade com drivers legados).",
+            tsHr);
+        deferredTuningSpace = true;
         return true;
+    }
+
+    private IDVBTuningSpace2? BuildConfiguredTuningSpace(NetworkProviderMode mode, int initialFrequencyKHz)
+    {
+        // Try cloning Windows' built-in ISDB-T/DVB-T TuningSpace first (inherits default component types),
+        // falling back to a fresh DVBTuningSpace instance.
+        bool isIsdb = mode == NetworkProviderMode.IsdbT6MHz;
+        Guid netGuid = isIsdb ? BdaGuids.IsdbTNetworkType : BdaGuids.ClsidDvbTNetworkProvider;
+        string netGuidBstr = isIsdb ? BdaGuids.IsdbTNetworkTypeString : BdaGuids.DvbTNetworkTypeString;
+        string uniqueName = isIsdb ? "ISDB-T" : "DVB-T";
+        string friendlyName = isIsdb ? "ISDB-T (6 MHz)" : "DVB-T Genérico (6 MHz)";
+        DVBSystemType sysType = isIsdb
+            ? (DVBSystemType)BdaGuids.DvbSystemTypeIsdbTerrestrial
+            : DVBSystemType.Terrestrial;
+
+        IDVBTuningSpace2? ts = TryFindSystemTuningSpace(netGuid, uniqueName, clone: true);
+        if (ts != null)
+        {
+            Log(LogLevel.Info, "TUNINGSPACE", $"TuningSpace \"{uniqueName}\" clonado de SystemTuningSpaces.");
+        }
+        else
+        {
+            ts = (IDVBTuningSpace2)new DVBTuningSpace();
+            Log(LogLevel.Info, "TUNINGSPACE", $"Instanciado novo DVBTuningSpace para {friendlyName}.");
+        }
+
+        // Explicitly apply required properties for ISDB-T / DVB-T
+        CheckLogHr("TUNINGSPACE", $"put_UniqueName(\"{uniqueName}\")", ts.put_UniqueName(uniqueName));
+        CheckLogHr("TUNINGSPACE", $"put_FriendlyName(\"{friendlyName}\")", ts.put_FriendlyName(friendlyName));
+        CheckLogHr("TUNINGSPACE", "put_FrequencyMapping(\"\")", ts.put_FrequencyMapping(string.Empty));
+
+        // Use BSTR put_NetworkType first (most compatible with msvidctl.dll IDispatch/Dual), fallback to put__NetworkType
+        int hrNet = ts.put_NetworkType(netGuidBstr);
+        if (hrNet < 0)
+        {
+            Log(LogLevel.Warning, "TUNINGSPACE", $"put_NetworkType(\"{netGuidBstr}\") falhou; tentando put__NetworkType(Guid).", hrNet);
+            hrNet = ts.put__NetworkType(netGuid);
+            CheckLogHr("TUNINGSPACE", $"put__NetworkType({netGuid:B})", hrNet);
+        }
+        else
+        {
+            CheckLogHr("TUNINGSPACE", $"put_NetworkType({netGuidBstr})", hrNet);
+        }
+
+        int hrSys = ts.put_SystemType(sysType);
+        CheckLogHr("TUNINGSPACE", $"put_SystemType({(isIsdb ? "ISDBTerrestrial=3" : "DVB_Terrestrial=1")})", hrSys);
+
+        int hrNid = ts.put_NetworkID(-1);
+        if (hrNid < 0)
+        {
+            Log(LogLevel.Debug, "TUNINGSPACE", "put_NetworkID(-1) recusado; aplicando put_NetworkID(0).", hrNid);
+            CheckLogHr("TUNINGSPACE", "put_NetworkID(0)", ts.put_NetworkID(0));
+        }
+        else
+        {
+            CheckLogHr("TUNINGSPACE", "put_NetworkID(-1)", hrNid);
+        }
+
+        // Attach default 6 MHz terrestrial locator (Frequency = -1 on DefaultLocator, actual freq goes on TuneRequest)
+        IDVBTLocator defaultLocator = CreateTerrestrialLocator(carrierFrequencyKHz: -1, verbose: true);
+        try
+        {
+            int hrLoc = ts.put_DefaultLocator(defaultLocator);
+            CheckLogHr("TUNINGSPACE", $"put_DefaultLocator(DVBTLocator, BW={UhfChannel.BandwidthMHz} MHz)", hrLoc);
+        }
+        finally
+        {
+            SafeRelease(defaultLocator);
+        }
+
+        // Read-back verification logged for diagnostics
+        _ = ts.get_NetworkType(out string verifiedNet);
+        _ = ts.get_SystemType(out DVBSystemType verifiedSys);
+        Log(LogLevel.Info, "TUNINGSPACE",
+            $"Verificado: UniqueName=\"{uniqueName}\", NetworkType={verifiedNet}, SystemType={(int)verifiedSys} ({(isIsdb ? "ISDBTerrestrial" : verifiedSys.ToString())}), InitFreq={initialFrequencyKHz} kHz.");
+
+        return ts;
+    }
+
+    private IDVBTuningSpace2? TryFindSystemTuningSpace(Guid expectedNetworkType, string expectedName, bool clone = false)
+    {
+        ITuningSpaceContainer? container = null;
+        IEnumTuningSpaces? enumerator = null;
+
+        try
+        {
+            container = (ITuningSpaceContainer)new SystemTuningSpaces();
+            if (container.get_EnumTuningSpaces(out enumerator) < 0 || enumerator == null)
+                return null;
+
+            ITuningSpace[] batch = new ITuningSpace[1];
+            while (enumerator.Next(1, batch, IntPtr.Zero) == 0 && batch[0] != null)
+            {
+                ITuningSpace candidate = batch[0];
+                bool matched = false;
+                try
+                {
+                    _ = candidate.get__NetworkType(out Guid candGuid);
+                    _ = candidate.get_UniqueName(out string candName);
+
+                    if (candGuid == expectedNetworkType ||
+                        string.Equals(candName, expectedName, StringComparison.OrdinalIgnoreCase))
+                    {
+                        if (clone)
+                        {
+                            if (candidate.Clone(out ITuningSpace cloned) >= 0 && cloned is IDVBTuningSpace2 clonedDvb)
+                            {
+                                return clonedDvb;
+                            }
+                        }
+                        else if (candidate is IDVBTuningSpace2 directDvb)
+                        {
+                            matched = true;
+                            return directDvb;
+                        }
+                    }
+                }
+                finally
+                {
+                    if (!matched) SafeRelease(candidate);
+                }
+            }
+        }
+        catch (Exception ex)
+        {
+            Log(LogLevel.Debug, "TUNINGSPACE", $"SystemTuningSpaces indisponível: {ex.Message}", ex.HResult);
+        }
+        finally
+        {
+            SafeRelease(enumerator);
+            SafeRelease(container);
+        }
+
+        return null;
     }
 
     private bool InstantiateNetworkProvider(Guid clsid, string friendlyName)
@@ -416,7 +701,6 @@ public sealed class BdaGraphEngine : IDisposable
 
         try
         {
-            // Prefer exact DevicePath match, then Name match, then index match
             matched = devices.FirstOrDefault(d =>
                           !string.IsNullOrEmpty(target.DevicePath) &&
                           string.Equals(d.DevicePath, target.DevicePath, StringComparison.OrdinalIgnoreCase))
@@ -490,7 +774,6 @@ public sealed class BdaGraphEngine : IDisposable
 
         string? usbVidPid = ExtractUsbVidPid(tunerDevice.DevicePath);
 
-        // Order receiver candidates: matching USB VID/PID first, then matching device name tokens
         var ordered = receivers
             .Select(r => new
             {
@@ -580,7 +863,7 @@ public sealed class BdaGraphEngine : IDisposable
             int addNullHr = _graphBuilder.AddFilter(nullRenderer, "Null Renderer");
 
             if (addGrabHr >= 0 && addNullHr >= 0 &&
-                TryConnectFilters(captureEndpoint, grabberFilter, "Capture -> SampleGrabber", out int hr1) &&
+                TryConnectFilters(captureEndpoint, grabberFilter, "Capture -> SampleGrabber", out _) &&
                 TryConnectFilters(grabberFilter, nullRenderer, "SampleGrabber -> NullRenderer", out int hr2))
             {
                 _intermediateSinkFilter = grabberFilter;
@@ -600,7 +883,6 @@ public sealed class BdaGraphEngine : IDisposable
         }
 
         // Strategy 3: Capture -> MPEG-2 Demultiplexer (no mapped PIDs, no video/audio decoders)
-        // Required by certain BDA drivers whose output pin strictly enforces an MPEG-2 TS Demux allocator.
         try
         {
             var demux = (IBaseFilter)new MPEG2Demultiplexer();
@@ -625,39 +907,48 @@ public sealed class BdaGraphEngine : IDisposable
         return string.Empty;
     }
 
-    private void DiscoverSignalStatistics()
+    private void DiscoverControlNodes()
     {
-        foreach (var existing in _signalStatsNodes)
-        {
-            if (!ReferenceEquals(existing, _tunerFilter) && !ReferenceEquals(existing, _captureFilter))
-                SafeRelease(existing);
-        }
-        _signalStatsNodes.Clear();
+        ReleaseControlNodes();
 
-        InspectFilterForSignalStatistics(_tunerFilter, "Tuner");
+        InspectFilterTopology(_tunerFilter, "Tuner");
         if (_captureFilter != null)
-            InspectFilterForSignalStatistics(_captureFilter, "Capture");
+            InspectFilterTopology(_captureFilter, "Capture");
 
         if (_signalStatsNodes.Count == 0)
         {
             Log(LogLevel.Warning, "STATS",
-                "Nenhum nó IBDA_SignalStatistics encontrado via IBDA_Topology. Tentando fallback via ITuner.get_SignalStrength durante polling.");
+                "Nenhum nó IBDA_SignalStatistics encontrado via IBDA_Topology. Usando fallback ITuner.get_SignalStrength.");
         }
         else
         {
+            string nodeList = string.Join(", ", _signalStatsNodes.Select(n => $"{n.FilterLabel} Nó #{n.NodeId}"));
             Log(LogLevel.Success, "STATS",
-                $"IBDA_SignalStatistics pronta ({_signalStatsNodes.Count} nó(s) de controle ativo(s)).", 0);
+                $"IBDA_SignalStatistics pronta em {_signalStatsNodes.Count} nó(s): [{nodeList}].", 0);
+        }
+
+        if (_frequencyFilterNodes.Count > 0)
+        {
+            string ffList = string.Join(", ", _frequencyFilterNodes.Select(n => $"{n.FilterLabel} Nó #{n.NodeId}"));
+            Log(LogLevel.Success, "FREQCTL",
+                $"IBDA_FrequencyFilter disponível para sintonia direta em hardware: [{ffList}].", 0);
         }
     }
 
-    private void InspectFilterForSignalStatistics(IBaseFilter? filter, string filterLabel)
+    private void InspectFilterTopology(IBaseFilter? filter, string filterLabel)
     {
         if (filter == null) return;
 
-        // Direct QI fallback check
+        // Direct QI fallback check on filter itself
         if (filter is IBDA_SignalStatistics directStats)
         {
-            _signalStatsNodes.Add(directStats);
+            _signalStatsNodes.Add(new SignalStatsNodeEntry
+            {
+                FilterLabel = filterLabel,
+                NodeId = -1,
+                Stats = directStats,
+                IsFilterItself = true
+            });
             Log(LogLevel.Success, "STATS", $"IBDA_SignalStatistics obtida diretamente no filtro {filterLabel}.", 0);
         }
 
@@ -679,7 +970,7 @@ public sealed class BdaGraphEngine : IDisposable
             $"{filterLabel}.IBDA_Topology: {nodeCount} nó(s) detectado(s) [{string.Join(", ", nodeTypes.Take(nodeCount))}].",
             hrNodes);
 
-        // Also inspect template connections to discover exact pin pairs if (0, 1) isn't valid
+        // Build candidate pin pairs for GetControlNode
         var pinPairs = new List<(int InPin, int OutPin)> { (0, 1), (0, 0) };
         var connections = new BDATemplateConnection[32];
         int hrConn = topology.GetTemplateConnections(out int connCount, connections.Length, connections);
@@ -704,38 +995,30 @@ public sealed class BdaGraphEngine : IDisposable
             Guid[] ifaceGuids = new Guid[64];
             int hrIf = topology.GetNodeInterfaces(nodeType, out int ifaceCount, ifaceGuids.Length, ifaceGuids);
 
-            bool advertisesStats = hrIf >= 0 && ifaceGuids.Take(Math.Min(ifaceCount, ifaceGuids.Length))
-                .Any(g => g == BdaGuids.IidBdaSignalStatistics);
+            var declared = hrIf >= 0
+                ? ifaceGuids.Take(Math.Min(ifaceCount, ifaceGuids.Length)).ToHashSet()
+                : [];
+
+            bool hasStats = declared.Contains(BdaGuids.IidBdaSignalStatistics);
+            bool hasFreq = declared.Contains(BdaGuids.IidBdaFrequencyFilter);
+            bool hasAutoDemod = declared.Contains(BdaGuids.IidBdaAutoDemodulate);
 
             Log(LogLevel.Debug, "TOPOLOGY",
-                $"{filterLabel} Nó #{nodeType}: {ifaceCount} interface(s), IBDA_SignalStatistics={(advertisesStats ? "SIM" : "não")}.",
+                $"{filterLabel} Nó #{nodeType}: {ifaceCount} iface(s) | SignalStats={(hasStats ? "SIM" : "não")}, FreqFilter={(hasFreq ? "SIM" : "não")}, AutoDemod={(hasAutoDemod ? "SIM" : "não")}.",
                 hrIf);
 
-            if (!advertisesStats)
-                continue;
-
-            TryAcquireSignalStatsFromNode(topology, filterLabel, nodeType, pinPairs, logFailure: true);
-        }
-
-        // Second-pass fallback: some legacy BDA drivers omit IBDA_SignalStatistics from GetNodeInterfaces
-        // even though GetControlNode exposes it on the demodulator node.
-        if (_signalStatsNodes.Count == 0 && nodeCount > 0)
-        {
-            Log(LogLevel.Debug, "TOPOLOGY",
-                $"{filterLabel}: realizando varredura direta de GetControlNode em todos os {nodeCount} nó(s)...");
-            for (int i = 0; i < Math.Min(nodeCount, nodeTypes.Length); i++)
-            {
-                TryAcquireSignalStatsFromNode(topology, filterLabel, nodeTypes[i], pinPairs, logFailure: false);
-            }
+            // Probe GetControlNode for every node so we capture SignalStatistics, FrequencyFilter, and AutoDemodulate
+            // even on legacy drivers that omit interfaces from GetNodeInterfaces
+            AcquireInterfacesFromNode(topology, filterLabel, nodeType, pinPairs, logStatsFailure: hasStats);
         }
     }
 
-    private void TryAcquireSignalStatsFromNode(
+    private void AcquireInterfacesFromNode(
         IBDA_Topology topology,
         string filterLabel,
         int nodeType,
         List<(int InPin, int OutPin)> pinPairs,
-        bool logFailure)
+        bool logStatsFailure)
     {
         int lastCtrlHr = unchecked((int)0x80004005);
 
@@ -744,22 +1027,60 @@ public sealed class BdaGraphEngine : IDisposable
             int hrCtrl = topology.GetControlNode(inPin, outPin, nodeType, out object? controlNode);
             lastCtrlHr = hrCtrl;
 
-            if (hrCtrl >= 0 && controlNode != null)
-            {
-                if (controlNode is IBDA_SignalStatistics stats)
-                {
-                    _signalStatsNodes.Add(stats);
-                    Log(LogLevel.Success, "STATS",
-                        $"IBDA_SignalStatistics obtida em {filterLabel} Nó #{nodeType} (pinos {inPin}→{outPin}).",
-                        hrCtrl);
-                    return;
-                }
+            if (hrCtrl < 0 || controlNode == null)
+                continue;
 
-                SafeRelease(controlNode);
+            bool retained = false;
+
+            if (controlNode is IBDA_SignalStatistics stats)
+            {
+                _signalStatsNodes.Add(new SignalStatsNodeEntry
+                {
+                    FilterLabel = filterLabel,
+                    NodeId = nodeType,
+                    Stats = stats,
+                    IsFilterItself = false
+                });
+                Log(LogLevel.Success, "STATS",
+                    $"IBDA_SignalStatistics obtida em {filterLabel} Nó #{nodeType} (pinos {inPin}→{outPin}).",
+                    hrCtrl);
+                retained = true;
             }
+
+            if (controlNode is IBDA_FrequencyFilter freqFilter)
+            {
+                _frequencyFilterNodes.Add(new ControlNodeEntry<IBDA_FrequencyFilter>
+                {
+                    FilterLabel = filterLabel,
+                    NodeId = nodeType,
+                    Interface = freqFilter,
+                    IsFilterItself = false
+                });
+                Log(LogLevel.Debug, "FREQCTL",
+                    $"IBDA_FrequencyFilter obtida em {filterLabel} Nó #{nodeType} (pinos {inPin}→{outPin}).",
+                    hrCtrl);
+                retained = true;
+            }
+
+            if (controlNode is IBDA_AutoDemodulate autoDemod)
+            {
+                _autoDemodNodes.Add(new ControlNodeEntry<IBDA_AutoDemodulate>
+                {
+                    FilterLabel = filterLabel,
+                    NodeId = nodeType,
+                    Interface = autoDemod,
+                    IsFilterItself = false
+                });
+                retained = true;
+            }
+
+            if (!retained)
+                SafeRelease(controlNode);
+
+            return;
         }
 
-        if (logFailure)
+        if (logStatsFailure)
         {
             Log(LogLevel.Warning, "STATS",
                 $"Nó #{nodeType} de {filterLabel} anuncia IBDA_SignalStatistics, mas GetControlNode falhou.",
@@ -767,7 +1088,7 @@ public sealed class BdaGraphEngine : IDisposable
         }
     }
 
-    private int SubmitTuneRequestInternal(int frequencyKHz, bool verbose)
+    private int SubmitNetworkProviderTuneRequest(int frequencyKHz, bool verbose)
     {
         if (_tuner == null || _tuningSpace == null)
             return unchecked((int)0x80040227);
@@ -780,7 +1101,7 @@ public sealed class BdaGraphEngine : IDisposable
             int hrCreate = _tuningSpace.CreateTuneRequest(out baseRequest);
             if (hrCreate < 0 || baseRequest == null)
             {
-                Log(LogLevel.Error, "TUNE", $"CreateTuneRequest() falhou para {frequencyKHz} kHz.", hrCreate);
+                Log(LogLevel.Warning, "TUNE", $"CreateTuneRequest() falhou para {frequencyKHz} kHz.", hrCreate);
                 return hrCreate;
             }
 
@@ -795,27 +1116,29 @@ public sealed class BdaGraphEngine : IDisposable
             int hrLoc = baseRequest.put_Locator(locator);
             if (hrLoc < 0)
             {
-                Log(LogLevel.Error, "TUNE", $"put_Locator({frequencyKHz} kHz, BW=6 MHz) falhou.", hrLoc);
+                Log(LogLevel.Warning, "TUNE", $"put_Locator({frequencyKHz} kHz, BW=6 MHz) falhou.", hrLoc);
                 return hrLoc;
             }
 
             int hrTune = _tuner.put_TuneRequest(baseRequest);
             if (hrTune < 0)
             {
-                Log(LogLevel.Error, "TUNE", $"ITuner.put_TuneRequest({frequencyKHz} kHz, 6 MHz) recusado pelo driver.", hrTune);
+                Log(LogLevel.Warning, "TUNE",
+                    $"ITuner.put_TuneRequest({frequencyKHz} kHz, 6 MHz) retornou erro (aplicando sintonia direta via IBDA_FrequencyFilter).",
+                    hrTune);
             }
             else if (verbose)
             {
                 var ch = UhfChannel.FindByFrequency(frequencyKHz);
                 string chLabel = ch != null ? $" (CH {ch.Number})" : "";
-                Log(LogLevel.Success, "TUNE", $"Sintonizado em {frequencyKHz} kHz{chLabel} [BW=6 MHz].", hrTune);
+                Log(LogLevel.Success, "TUNE", $"ITuner.put_TuneRequest({frequencyKHz} kHz{chLabel}, BW=6 MHz) aceito.", hrTune);
             }
 
             return hrTune;
         }
         catch (Exception ex)
         {
-            Log(LogLevel.Error, "TUNE", $"Exceção ao sintonizar {frequencyKHz} kHz: {ex.Message}", ex.HResult);
+            Log(LogLevel.Warning, "TUNE", $"Exceção em put_TuneRequest({frequencyKHz} kHz): {ex.Message}", ex.HResult);
             return ex.HResult;
         }
         finally
@@ -825,11 +1148,69 @@ public sealed class BdaGraphEngine : IDisposable
         }
     }
 
-    private IDVBTLocator CreateTerrestrialLocator(int frequencyKHz, bool verbose)
+    private int ApplyDirectHardwareFrequency(int frequencyKHz, bool verbose)
+    {
+        if (_frequencyFilterNodes.Count == 0)
+            return unchecked((int)0x80004002);
+
+        IBDA_DeviceControl? tunerCtrl = _tunerFilter as IBDA_DeviceControl;
+        IBDA_DeviceControl? captureCtrl = _captureFilter as IBDA_DeviceControl;
+
+        try
+        {
+            int hrStart = tunerCtrl?.StartChanges() ?? 0;
+            _ = captureCtrl?.StartChanges();
+
+            int lastFreqHr = unchecked((int)0x80004005);
+            int lastBwHr = 0;
+
+            foreach (var ff in _frequencyFilterNodes)
+            {
+                // Standard BDA multiplier = 1000 (kHz units). Ignore E_NOTIMPL on drivers with fixed kHz multiplier.
+                _ = ff.Interface.put_FrequencyMultiplier(1000);
+                lastFreqHr = ff.Interface.put_Frequency(frequencyKHz);
+                lastBwHr = ff.Interface.put_Bandwidth(UhfChannel.BandwidthMHz);
+            }
+
+            foreach (var ad in _autoDemodNodes)
+            {
+                _ = ad.Interface.put_AutoDemodulate();
+            }
+
+            int hrCheck = tunerCtrl?.CheckChanges() ?? 0;
+            int hrCommit = tunerCtrl?.CommitChanges() ?? lastFreqHr;
+            _ = captureCtrl?.CommitChanges();
+
+            if (verbose)
+            {
+                var ch = UhfChannel.FindByFrequency(frequencyKHz);
+                string chLabel = ch != null ? $" (CH {ch.Number:D2})" : "";
+                Log(hrCommit >= 0 && lastFreqHr >= 0 ? LogLevel.Success : LogLevel.Warning,
+                    "FREQCTL",
+                    $"Hardware commit {frequencyKHz} kHz{chLabel} BW=6MHz | Start=0x{hrStart:X8}, Freq=0x{lastFreqHr:X8}, BW=0x{lastBwHr:X8}, Check=0x{hrCheck:X8}, Commit=0x{hrCommit:X8}",
+                    hrCommit);
+            }
+            else if (hrCommit < 0 || lastFreqHr < 0)
+            {
+                Log(LogLevel.Warning, "FREQCTL",
+                    $"Hardware commit falhou em {frequencyKHz} kHz (Freq=0x{lastFreqHr:X8}, Commit=0x{hrCommit:X8}).",
+                    hrCommit < 0 ? hrCommit : lastFreqHr);
+            }
+
+            return hrCommit >= 0 ? lastFreqHr : hrCommit;
+        }
+        catch (Exception ex)
+        {
+            Log(LogLevel.Warning, "FREQCTL", $"Exceção em IBDA_FrequencyFilter({frequencyKHz} kHz): {ex.Message}", ex.HResult);
+            return ex.HResult;
+        }
+    }
+
+    private IDVBTLocator CreateTerrestrialLocator(int carrierFrequencyKHz, bool verbose)
     {
         var locator = (IDVBTLocator)new DVBTLocator();
 
-        int hrFreq = locator.put_CarrierFrequency(frequencyKHz);
+        int hrFreq = locator.put_CarrierFrequency(carrierFrequencyKHz);
         int hrBw = locator.put_Bandwidth(UhfChannel.BandwidthMHz);
         locator.put_Modulation(ModulationType.ModNotSet);
         locator.put_InnerFEC(FECMethod.MethodNotSet);
@@ -843,7 +1224,7 @@ public sealed class BdaGraphEngine : IDisposable
 
         if (verbose)
         {
-            CheckLogHr("LOCATOR", $"put_CarrierFrequency({frequencyKHz} kHz)", hrFreq);
+            CheckLogHr("LOCATOR", $"put_CarrierFrequency({carrierFrequencyKHz})", hrFreq);
             CheckLogHr("LOCATOR", $"put_Bandwidth({UhfChannel.BandwidthMHz} MHz)", hrBw);
         }
 

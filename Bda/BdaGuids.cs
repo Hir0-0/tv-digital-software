@@ -22,9 +22,11 @@ public static class BdaGuids
     /// Windows 7+ ISDB-T Network Type GUID (Default Tuning Spaces: Local ISDB-T Digital Antenna).
     /// </summary>
     public static readonly Guid IsdbTNetworkType = new("95037F6F-3AC7-4452-B6C4-45A9CE9292A2");
+    public const string IsdbTNetworkTypeString = "{95037F6F-3AC7-4452-B6C4-45A9CE9292A2}";
+    public const string DvbTNetworkTypeString = "{216C62DF-6D7F-4E9A-8571-05F14EDB766A}";
 
     /// <summary>
-    /// Alternative ISDB-T / ISDB-S Network Type GUIDs for diagnostic identification in ITunerCap.
+    /// Alternative ISDB / DVB / ATSC Network Type GUIDs for diagnostic identification in ITunerCap.
     /// </summary>
     public static readonly Guid IsdbSNetworkType = new("B0A4E6A0-6A1A-4B83-BB5B-903E1D90E6B6");
     public static readonly Guid DvbSNetworkType = new("FA4B375A-45B4-4D45-8440-263957B11623");
@@ -32,9 +34,12 @@ public static class BdaGuids
     public static readonly Guid AtscNetworkType = new("0DAD2FDD-5FD7-11D3-8F50-00C04F7971E2");
 
     /// <summary>
-    /// IID_IBDA_SignalStatistics ({1347D106-CF3A-428A-A5CB-AC0D9A2A4338}).
+    /// Key BDA control node interface IIDs discovered via IBDA_Topology.
     /// </summary>
     public static readonly Guid IidBdaSignalStatistics = new("1347D106-CF3A-428A-A5CB-AC0D9A2A4338");
+    public static readonly Guid IidBdaFrequencyFilter = new("71985F47-1CA1-11D3-9CC8-00C04F7971E0");
+    public static readonly Guid IidBdaAutoDemodulate = new("DDF15B12-BD25-11D2-9CA0-00C04F7971E0");
+    public static readonly Guid IidBdaDigitalDemodulator = new("EF30F379-985B-4D10-B640-A79D5E04E1E0");
 
     /// <summary>
     /// DVBSystemType.ISDBTerrestrial = 3 (added in Windows 7 SDK tuner.h, missing from legacy DirectShowLib enum).
